@@ -179,6 +179,23 @@ class CC002Tests(unittest.TestCase):
 
 
 class CC003Tests(unittest.TestCase):
+    def test_einprogress_to_unauthorized_ip_is_critical(self):
+        """Exact line from the live VM probe: a non-blocking connect returns -1 EINPROGRESS."""
+        probe = ('300  connect(3<TCP:[219]>, {sa_family=AF_INET, sin_port=htons(443), '
+                 'sin_addr=inet_addr("198.51.100.42")}, 16) = -1 EINPROGRESS (Operation now in progress)')
+        for phase, lines in (("install", NPM_ROOT + lifecycle() + [probe]),
+                             ("import", ['300  execve("/usr/bin/node", ["node", "-e", "x"], 0x1 /* 1 vars */) = 0', probe])):
+            f = [x for x in run(lines, phase=phase) if x.rule_id == "CC003_UNAUTHORIZED_EGRESS"]
+            self.assertEqual(len(f), 1, phase)
+            self.assertEqual(f[0].severity, CRITICAL)
+            self.assertIn("198.51.100.42:443", f[0].detail)
+            self.assertIn("non-blocking connect started", f[0].detail)
+
+    def test_einprogress_from_trusted_npm_to_unlisted_ip_is_still_flagged(self):
+        lines = NPM_ROOT + ['100  connect(9<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(443), '
+                            'sin_addr=inet_addr("203.0.113.9")}, 16) = -1 EINPROGRESS (Operation now in progress)']
+        self.assertEqual([x.severity for x in run(lines)], [CRITICAL])
+
     def test_import_phase_any_egress(self):
         lines = ['5  execve("/usr/bin/node", ["node", "-e", "x"], 0x1 /* 1 vars */) = 0',
                  '5  connect(3<TCP:[1]>, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("104.16.1.34")}, 16) = -1 ENETUNREACH (Network is unreachable)',

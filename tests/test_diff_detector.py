@@ -157,6 +157,13 @@ class GitDetectionTests(unittest.TestCase):
         self.assertEqual([(c.name, c.manifest_path, c.line_number) for c in res.changes], [("httpx", "svc/pyproject.toml", 3)])
         env_res = resolve_base(self.repo, env={"CHAINGUARD_BASE_REVISION": base_sha})
         self.assertEqual(env_res.sha, base_sha)
+        # CHAINGUARD_BASE_REVISION wins over GITHUB_BASE_SHA and over the merge-commit parent.
+        head1 = subprocess.run(["git", "rev-parse", "HEAD^1"], cwd=self.repo, capture_output=True, text=True).stdout.strip()
+        both = resolve_base(self.repo, env={"GITHUB_BASE_SHA": head1, "CHAINGUARD_BASE_REVISION": base_sha})
+        self.assertEqual((both.sha, both.how), (base_sha, "CHAINGUARD_BASE_REVISION"))
+        self.assertNotEqual(base_sha, head1)
+        bogus = resolve_base(self.repo, env={"CHAINGUARD_BASE_REVISION": "0" * 40})
+        self.assertEqual(bogus.how, "HEAD^1 (merge commit)")
 
     def test_lockfile_transitive_and_covered(self):
         lock = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/a": {"version": "1.0.0"}}}

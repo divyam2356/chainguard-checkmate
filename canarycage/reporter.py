@@ -35,6 +35,9 @@ class PhaseRun:
     trace_lines: int = 0
     notes: list[str] = field(default_factory=list)
     skipped: str = ""
+    untrusted_processes: int = 0     # processes running package code (lifecycle scripts, build hooks, imports)
+    stdout_tail: str = ""
+    stderr_tail: str = ""
 
 
 @dataclass
@@ -43,11 +46,14 @@ class PackageResult:
     findings: list[Finding] = field(default_factory=list)
     phases: list[PhaseRun] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    scanner_errors: list[str] = field(default_factory=list)   # detonation could not be trusted (exit 2)
 
     @property
     def verdict(self) -> str:
         if any(f.severity == CRITICAL for f in self.findings):
             return "FAILED"
+        if self.scanner_errors:
+            return "ERROR"
         if self.findings:
             return "WARN"
         return "PASSED"
@@ -167,7 +173,7 @@ def render_text(report: Report, json_path: str | None = None) -> str:
     out.append(THIN_LINE)
     passed = sum(1 for r in report.results if r.verdict == "PASSED")
     warned = sum(1 for r in report.results if r.verdict == "WARN")
-    failed = sum(1 for r in report.results if r.verdict == "FAILED")
+    failed = sum(1 for r in report.results if r.verdict in {"FAILED", "ERROR"})
     out.append(f"Summary: {passed} package{'s' if passed != 1 else ''} PASSED, {warned} WARN, {failed} FAILED "
                f"({report.criticals} critical, {report.warning_count} warnings) in {report.duration_sec:.1f}s")
     if json_path:
@@ -220,7 +226,7 @@ def _code(text: str) -> str:
 
 
 def render_markdown(report: Report) -> str:
-    icon = {"FAILED": "❌", "WARN": "⚠️", "PASSED": "✅"}
+    icon = {"FAILED": "❌", "ERROR": "⛔", "WARN": "⚠️", "PASSED": "✅"}
     out = [f"### CanaryCage: {report.result_word}", ""]
     out.append(f"Detonated {len(report.results)} new or upgraded dependencies under `strace` "
                f"(base: `{_code(report.base_desc)}`). {report.criticals} critical, {report.warning_count} warnings.")

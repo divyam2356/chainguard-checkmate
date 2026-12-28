@@ -241,6 +241,8 @@ def run_scan(args, env: dict[str, str]) -> int:
             t = time.monotonic()
             res = sandbox.detonate(rt, cfg, change, idx)
             report.results.append(res)
+            for err in res.scanner_errors:
+                report.errors.append(f"{change.ecosystem}:{change.name} at {change.location}: {err}")
             crit = sum(1 for f in res.findings if f.severity == "CRITICAL")
             _print(f"[CanaryCage] {res.verdict:<6} {change.ecosystem}:{change.name} ({time.monotonic() - t:.1f}s, "
                    f"{crit} critical, {len(res.findings) - crit} warnings)")

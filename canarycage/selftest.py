@@ -33,6 +33,16 @@ def run_probe(out: TextIO) -> int:
         w(f"euid={os.geteuid()} HOME={os.environ.get('HOME')} cwd={os.getcwd()}\n")
     for t in ("strace", "node", "npm", "git", "python3", "unshare"):
         w(f"tool {t}: {shutil.which(t)}\n")
+    npm = shutil.which("npm")
+    if npm:
+        w(f"npm version: {sandbox.npm_version(npm) or '?'}\n")
+        for key in ("ignore-scripts", "install-links", "allow-scripts", "strict-allow-scripts"):
+            try:
+                val = subprocess.run([npm, "config", "get", key], capture_output=True, timeout=60,
+                                     stdin=subprocess.DEVNULL).stdout.decode("utf-8", "replace").strip()
+            except (OSError, subprocess.SubprocessError):
+                val = "?"
+            w(f"npm config {key}={val}\n")
     strace = shutil.which("strace")
     if strace:
         user = "nobody" if _user_exists("nobody") else None
@@ -124,6 +134,8 @@ def evaluate_fixture(fx: dict, res: PackageResult) -> tuple[bool, str]:
     actual = {"install": set(), "import": set()}
     for f in res.findings:
         actual.setdefault(f.phase, set()).add(f.rule_id)
+    if res.scanner_errors:
+        return False, "scanner error: " + "; ".join(res.scanner_errors)
     if fx.get("must_pass"):
         if res.findings:
             return False, f"expected no findings, got {sorted(actual['install'] | actual['import'])}"
@@ -142,6 +154,14 @@ def evaluate_fixture(fx: dict, res: PackageResult) -> tuple[bool, str]:
     return True, f"detected {got}"
 
 
+def write_output_tails(out: TextIO, ph) -> None:
+    """Show what the package manager printed, so skipped scripts are diagnosable from the log."""
+    for label, text in (("stdout", ph.stdout_tail), ("stderr", ph.stderr_tail)):
+        out.write(f"      {ph.phase} {label}:{'' if text else ' (empty)'}\n")
+        for line in text.splitlines():
+            out.write(f"        | {line}\n")
+
+
 def run_fixtures(repo: str, cfg: Config, out: TextIO) -> int:
     from . import sandbox
 
@@ -158,7 +178,7 @@ def run_fixtures(repo: str, cfg: Config, out: TextIO) -> int:
     ecosystems = {fx["ecosystem"] for fx in fixtures}
     rt = sandbox.create_runtime(repo, cfg, ephemeral=is_ephemeral(os.environ), ecosystems=ecosystems)
     out.write(f"runtime: user={rt.run_as or 'current'} strace={rt.caps.version} seccomp={rt.caps.seccomp_bpf} "
-              f"netns={rt.netns} notes={rt.notes}\n")
+              f"netns={rt.netns} npm={rt.npm_version or '?'} notes={rt.notes}\n")
     failures = 0
     try:
         for idx, fx in enumerate(fixtures):
@@ -169,7 +189,11 @@ def run_fixtures(repo: str, cfg: Config, out: TextIO) -> int:
             out.write(f"[{'PASS' if ok else 'FAIL'}] {fx['ecosystem']}:{fx['name']}: {why}\n")
             for ph in res.phases:
                 out.write(f"    {ph.phase}: exit={ph.exit_code} timeout={ph.timed_out} procs={ph.process_count} "
-                          f"{ph.skipped} {' | '.join(ph.notes)}\n")
+                          f"untrusted_procs={ph.untrusted_processes} {ph.skipped} {' | '.join(ph.notes)}\n")
+                if not ok and not ph.skipped and (ph.untrusted_processes == 0 or ph.process_count <= 1):
+                    write_output_tails(out, ph)
+            for e in res.scanner_errors:
+                out.write(f"    scanner error: {e}\n")
             for n in res.notes:
                 out.write(f"    note: {n}\n")
             for f in res.findings:

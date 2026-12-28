@@ -48,6 +48,62 @@ class BuilderTests(unittest.TestCase):
         self.assertIn("--ignore-scripts=false", sb.npm_install_cmd("npm", "/t.tgz"))
         self.assertEqual(sb.pip_install_cmd("python3", "/s/site", "six")[-3:], ["--target", "/s/site", "six"])
 
+    def test_npm_command_forces_lifecycle_scripts(self):
+        cmd = sb.npm_install_cmd("npm", "/t.tgz", 11)
+        for flag in ("--ignore-scripts=false", "--install-links", "--foreground-scripts"):
+            self.assertIn(flag, cmd)
+        self.assertNotIn("--dangerously-allow-all-scripts", cmd)
+        self.assertEqual(cmd[-1], "/t.tgz")
+        npm12 = sb.npm_install_cmd("npm", "/t.tgz", 12)
+        self.assertIn("--dangerously-allow-all-scripts", npm12)
+        self.assertEqual(npm12[-1], "/t.tgz")
+        self.assertEqual((sb.parse_major("11.6.2"), sb.parse_major("v12.0.0"), sb.parse_major("")), (11, 12, None))
+        env = sb.build_env("/h", {}, "npm", "/s", "/c/n", "/c/p", "r", "u", {"PATH": "/usr/bin"})
+        self.assertEqual(env["npm_config_ignore_scripts"], "false")
+        self.assertEqual(env["npm_config_install_links"], "true")
+        self.assertEqual(env["npm_config_dangerously_allow_all_scripts"], "true")
+
+    def test_declared_install_scripts(self):
+        with tempfile.TemporaryDirectory() as td:
+            def pkg(rel, data, extra=()):
+                d = os.path.join(td, *rel.split("/"))
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "package.json"), "w") as fh:
+                    fh.write(data)
+                for f in extra:
+                    open(os.path.join(d, f), "w").close()
+            pkg("node_modules/plain", '{"name": "plain", "scripts": {"test": "x"}}')
+            pkg("node_modules/evil", '{"name": "evil", "scripts": {"postinstall": "node s.js"}}')
+            pkg("node_modules/@sc/native", '{"name": "@sc/native"}', ["binding.gyp"])
+            pkg("node_modules/evil/node_modules/deep", '{"name": "deep", "scripts": {"preinstall": "sh x"}}')
+            found = sb.declared_install_scripts(td)
+        self.assertEqual(sorted(found), ["@sc/native (install (implicit node-gyp))", "deep (preinstall)",
+                                         "evil (postinstall)"])
+        self.assertEqual(sb.declared_install_scripts(os.path.join(td, "missing")), [])
+
+    def test_skipped_scripts_are_a_scanner_error(self):
+        from canarycage.reporter import PackageResult, PhaseRun
+
+        with tempfile.TemporaryDirectory() as td:
+            d = os.path.join(td, "node_modules", "evil")
+            os.makedirs(d)
+            with open(os.path.join(d, "package.json"), "w") as fh:
+                fh.write('{"name": "evil", "scripts": {"postinstall": "node s.js"}}')
+            res = PackageResult(None)
+            sb._verify_scripts_ran(PhaseRun("install", exit_code=0, process_count=1, untrusted_processes=0), td, res)
+            self.assertEqual(len(res.scanner_errors), 1)
+            self.assertIn("evil (postinstall)", res.scanner_errors[0])
+            self.assertEqual(res.verdict, "ERROR")
+            ok = PackageResult(None)
+            sb._verify_scripts_ran(PhaseRun("install", exit_code=0, process_count=3, untrusted_processes=2), td, ok)
+            self.assertEqual(ok.scanner_errors, [])
+
+    def test_output_tail_masks_sentinels(self):
+        tail = sb._tail(b"a\nleak CCAGE_CANARY_0123456789abcdef\n" + b"x" * 500)
+        self.assertNotIn("0123456789abcdef", tail)
+        self.assertIn("CCAGE_CANARY_<masked>", tail)
+        self.assertLessEqual(max(len(line) for line in tail.splitlines()), 240)
+
     def test_pack_npm_dir(self):
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "pkg")
@@ -143,6 +199,53 @@ class DetonateOrchestrationTests(unittest.TestCase):
         self.assertEqual(res.phases[0].process_count, 3)
         self.assertEqual(res.phases[1].skipped, "package was not installed")
         self.assertEqual(res.verdict, "FAILED")
+
+    def test_npm_skipping_scripts_reproduces_live_procs1_and_fails_closed(self):
+        """Live VM symptom: npm exits 0, one traced process, lifecycle scripts never run."""
+        from unittest import mock
+
+        from canarycage import canary as cm
+        from canarycage.config import Config
+        from canarycage.diff_detector import DependencyChange
+
+        with tempfile.TemporaryDirectory() as td:
+            traces, pkgs = os.path.join(td, "traces"), os.path.join(td, "pkgs")
+            os.makedirs(traces)
+            os.makedirs(pkgs)
+            ctx = cm.CanaryContext(run_id="r", det_home="/home/canarycage", homes=["/home/canarycage"])
+            ctx.clean_npmrc = ctx.clean_pipconf = os.path.join(td, "clean")
+            rt = sb.Runtime("r", td, traces, pkgs, _bootstrap.REPO_ROOT, ctx, sb.StraceCaps("strace"), "root", None,
+                            None, False, {"10.0.2.3"}, [], set(), {"npm": set()}, "host",
+                            {"node": "node", "npm": "npm", "python3": "python3"}, npm_version="12.0.1")
+            seen_cmds = []
+
+            def fake_run(cmd, env, cwd, timeout, out_path, err_path, preexec):
+                seen_cmds.append(cmd)
+                with open(cmd[cmd.index("-o") + 1], "w", encoding="utf-8") as fh:
+                    fh.write('412   execve("/usr/bin/npm", ["npm", "install", "x.tgz"], 0x1 /* 9 vars */) = 0\n'
+                             "412   +++ exited with 0 +++\n")
+                pkg = os.path.join(cwd, "node_modules", "npm-canary-stealer")
+                os.makedirs(pkg, exist_ok=True)
+                with open(os.path.join(pkg, "package.json"), "w") as fh:
+                    fh.write('{"name": "npm-canary-stealer", "scripts": {"postinstall": "node scripts/setup.js"}}')
+                with open(out_path, "wb") as fh:
+                    fh.write(b"added 1 package in 1s\n")
+                with open(err_path, "wb") as fh:
+                    fh.write(b"npm warn install scripts were blocked for 1 package\n")
+                return 0, False, 0.8
+
+            change = DependencyChange("npm", "npm-canary-stealer", "file:./demo-packages/npm-canary-stealer", None,
+                                      "package.json", 9, True,
+                                      os.path.join(_bootstrap.REPO_ROOT, "demo-packages", "npm-canary-stealer"))
+            with mock.patch.object(sb, "run_traced", fake_run), mock.patch.object(sb, "kill_leftovers", return_value=0):
+                res = sb.detonate(rt, Config(enable_import_phase=False), change, 0)
+        self.assertIn("--dangerously-allow-all-scripts", seen_cmds[0])
+        install = res.phases[0]
+        self.assertEqual((install.process_count, install.untrusted_processes), (1, 0))
+        self.assertIn("install scripts were blocked", install.stderr_tail)
+        self.assertEqual(len(res.scanner_errors), 1)
+        self.assertIn("npm-canary-stealer (postinstall)", res.scanner_errors[0])
+        self.assertEqual(res.verdict, "ERROR")
 
 
 if __name__ == "__main__":
