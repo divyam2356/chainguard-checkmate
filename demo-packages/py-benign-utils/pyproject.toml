@@ -1,0 +1,11 @@
+[build-system]
+requires = []
+build-backend = "cc_backend"
+backend-path = ["_build"]
+
+[project]
+name = "py-benign-utils"
+version = "1.0.0"
+description = "Clean CanaryCage test fixture: tiny helper with no side effects. Must pass."
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }

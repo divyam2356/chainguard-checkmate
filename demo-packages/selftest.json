@@ -1,0 +1,48 @@
+{
+  "_comment": "Expected CanaryCage results for the safe demo fixtures. Used by `cli.py --self-test fixtures` (the canarycage-selftest check). Registry entries prove zero false positives on real public packages.",
+  "fixtures": [
+    {
+      "ecosystem": "npm",
+      "name": "npm-benign-utils",
+      "path": "demo-packages/npm-benign-utils",
+      "must_pass": true
+    },
+    {
+      "ecosystem": "npm",
+      "name": "npm-canary-stealer",
+      "path": "demo-packages/npm-canary-stealer",
+      "expect": {"install": ["CC001_CANARY_FILE_ACCESS", "CC002_CANARY_EXFILTRATION", "CC003_UNAUTHORIZED_EGRESS"]}
+    },
+    {
+      "ecosystem": "npm",
+      "name": "npm-persistence-dropper",
+      "path": "demo-packages/npm-persistence-dropper",
+      "expect": {"install": ["CC004_SUSPICIOUS_EXEC", "CC005_FS_PERSISTENCE"]}
+    },
+    {
+      "ecosystem": "pypi",
+      "name": "py-benign-utils",
+      "path": "demo-packages/py-benign-utils",
+      "must_pass": true
+    },
+    {
+      "ecosystem": "pypi",
+      "name": "py-lazy-import-trap",
+      "path": "demo-packages/py-lazy-import-trap",
+      "expect": {"import": ["CC001_CANARY_FILE_ACCESS", "CC005_FS_PERSISTENCE"]},
+      "expect_clean_phases": ["install"]
+    },
+    {
+      "ecosystem": "npm",
+      "name": "ms",
+      "target": "ms@2.1.3",
+      "must_pass": true
+    },
+    {
+      "ecosystem": "pypi",
+      "name": "six",
+      "target": "six==1.16.0",
+      "must_pass": true
+    }
+  ]
+}

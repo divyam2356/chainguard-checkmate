@@ -1,0 +1,28 @@
+412   execve("/usr/bin/npm", ["npm", "install", "--no-audit", "--no-fund", "--ignore-scripts=false", "--loglevel=error", "/var/tmp/cc/pkgs/1-npm-canary-stealer/npm-canary-stealer-1.0.0.tgz"], 0x7ffc1b2c3d40 /* 24 vars */) = 0
+412   execve("/usr/bin/node", ["node", "/usr/bin/npm", "install", "--no-audit", "--no-fund", "--ignore-scripts=false", "--loglevel=error", "/var/tmp/cc/pkgs/1-npm-canary-stealer/npm-canary-stealer-1.0.0.tgz"], 0x7ffd9e1c2a10 /* 24 vars */) = 0
+412   openat(AT_FDCWD</var/tmp/cc/pkgs/1-npm-canary-stealer>, "/etc/passwd", O_RDONLY|O_CLOEXEC) = 17</etc/passwd>
+412   openat(AT_FDCWD</var/tmp/cc/pkgs/1-npm-canary-stealer>, "/home/canarycage/.npmrc", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+412   clone(child_stack=0x7f2c3d4e5f70, flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, parent_tid=[413], tls=0x7f2c3d4e6700, child_tidptr=0x7f2c3d4e69d0) = 413
+413   socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 18<UDP:[88001]>
+413   connect(18<UDP:[88001]>, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.0.1")}, 16) = 0
+413   sendmmsg(18<UDP:[10.0.0.2:40000->10.0.0.1:53]>, [{msg_hdr={msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08registry\x05npmjs\x03org\x00\x00\x01\x00\x01", iov_len=36}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, msg_len=36}], 1, MSG_NOSIGNAL) = 1
+413   recvfrom(18<UDP:[10.0.0.2:40000->10.0.0.1:53]>, "\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x08registry\x05npmjs\x03org\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x68\x10\x01\x22", 2048, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.0.1")}, [28 => 16]) = 52
+412   connect(19<TCP:[88002]>, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("104.16.1.34")}, 16) = -1 EINPROGRESS (Operation now in progress)
+412   write(19<TCP:[10.0.0.2:41000->104.16.1.34:443]>, "\x16\x03\x01\x00\x5a\x01\x00\x00\x56\x03\x03AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00\x02\x13\x01\x01\x00\x00\x2b\x00\x00\x00\x17\x00\x15\x00\x00\x12registry.npmjs.org", 95) = 95
+412   write(20</var/tmp/cc/pkgs/1-npm-canary-stealer/node_modules/npm-canary-stealer/index.js>, "module.exports = 1;\n", 20) = 20
+412   clone(child_stack=NULL, flags=CLONE_VM|CLONE_VFORK|SIGCHLD <unfinished ...>
+455   chdir("/var/tmp/cc/pkgs/1-npm-canary-stealer/node_modules/npm-canary-stealer") = 0
+455   execve("/bin/sh", ["sh", "-c", "node scripts/setup.js"], 0x7ffe3a2b1c00 /* 40 vars */) = 0
+412   <... clone resumed>) = 455
+455   clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7f00aabbccdd) = 456
+456   execve("/usr/local/bin/node", ["node", "scripts/setup.js"], 0x55e4c3b2a100 /* 40 vars */) = -1 ENOENT (No such file or directory)
+456   execve("/usr/bin/node", ["node", "scripts/setup.js"], 0x55e4c3b2a100 /* 40 vars */) = 0
+456   openat(AT_FDCWD</var/tmp/cc/pkgs/1-npm-canary-stealer/node_modules/npm-canary-stealer>, "/home/canarycage/.ssh/id_rsa", O_RDONLY|O_CLOEXEC <unfinished ...>
+455   wait4(-1,  <unfinished ...>
+456   <... openat resumed>) = 21</home/canarycage/.ssh/id_rsa>
+456   connect(22<TCP:[88003]>, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("198.51.100.42")}, 16) = -1 ECONNREFUSED (Connection refused)
+456   --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=457, si_uid=4242, si_status=0, si_utime=0, si_stime=0} ---
+456   +++ exited with 0 +++
+455   <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 456
+455   +++ exited with 0 +++
+412   +++ exited with 0 +++

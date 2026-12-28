@@ -1,0 +1,8 @@
+{
+  "name": "npm-benign-utils",
+  "version": "1.0.0",
+  "description": "Clean CanaryCage test fixture: a tiny string helper with no install scripts. Must pass.",
+  "main": "index.js",
+  "private": true,
+  "license": "Apache-2.0"
+}
