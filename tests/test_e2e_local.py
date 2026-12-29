@@ -1,8 +1,8 @@
 """Real strace detonation of every demo fixture. Linux with strace, node and npm only.
 
-Runs automatically in the canarycage-selftest check (Chainguard microVM) and is
-skipped on Windows/macOS. Set CANARYCAGE_E2E=1 to force it on a Linux machine
-you are happy to use as a sandbox (decoys go into a scratch HOME).
+Skipped on Windows/macOS. On Linux with strace it runs when CANARYCAGE_E2E=1 is set
+(or inside a Chainguard Checks VM); use a machine you are happy to treat as a sandbox
+(decoys go into a scratch HOME).
 """
 
 import io

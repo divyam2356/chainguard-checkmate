@@ -32,23 +32,23 @@ class ChainguardDirTests(unittest.TestCase):
                     self.assertEqual(embedded[f"canarycage/{fname}"], fh.read().replace(b"\r\n", b"\n"), fname)
         self.assertIn("__main__.py", embedded)
 
-    def test_scripts_fit_in_one_argv_string(self):
+    def test_script_fits_in_one_argv_string(self):
         with open(_bootstrap.CHECK_YAML, encoding="utf-8") as fh:
             text = fh.read()
-        for check in ("canarycage", "canarycage-selftest"):
-            script = extract_check_script(text, check)
-            self.assertLess(len(script.encode()), ARG_MAX_SINGLE, check)
-            compile(script, check, "exec")
+        script = extract_check_script(text, "canarycage")
+        self.assertLess(len(script.encode()), ARG_MAX_SINGLE)
+        compile(script, "canarycage", "exec")
 
     def test_yaml_shape(self):
         with open(_bootstrap.CHECK_YAML, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
         self.assertIn("version: 1", lines)
         self.assertIn("    - python-3.13", lines)
-        self.assertEqual(lines.count("    shell: python-3.13"), 2)
-        self.assertIn("      requested: true", lines)
+        self.assertEqual(lines.count("    shell: python-3.13"), 1)
+        self.assertIn("  canarycage:", lines)
+        self.assertNotIn("  canarycage-selftest:", lines, "adopters must get only the canarycage check")
         for host in ("registry.npmjs.org", "pypi.org", "files.pythonhosted.org"):
-            self.assertEqual(lines.count(f"        - {host}"), 2)
+            self.assertEqual(lines.count(f"        - {host}"), 1)
 
 
 class PortabilityTests(FreshRepoCase):
@@ -68,12 +68,6 @@ class PortabilityTests(FreshRepoCase):
         self.assertTrue(os.path.isfile(self.pyz))
         status = os.popen(f'git -C "{self.repo}" status --porcelain').read()
         self.assertEqual(status.strip(), "", "the check must not write into the repository")
-
-    def test_selftest_check_skips_cleanly_in_unseen_repo(self):
-        proc = self.run_check("canarycage-selftest")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("unit tests skipped", proc.stdout)
-        self.assertIn("fixtures skipped", proc.stdout)
 
     def test_corrupt_payload_is_refused(self):
         path = os.path.join(self.repo, ".chainguard", "ci.yaml")

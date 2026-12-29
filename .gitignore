@@ -2,16 +2,36 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.coverage
+htmlcov/
 
-# Local virtual environments
+# Local virtual environments and secrets
 .venv/
 venv/
+.env
+.env.*
 
 # Local installs and builds of demo fixtures
 node_modules/
 *.egg-info/
 build/
 dist/
+
+# Editors, IDEs and agent tooling
+.vscode/
+.idea/
+.kiro/
+.claude/
+.cursor/
+*.swp
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
 
 # Local chainctl binary (the Windows install downloads it into the working directory)
 chainctl.exe
