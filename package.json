@@ -5,5 +5,7 @@
   "description": "Tiny sample app used to demonstrate CanaryCage on pull requests.",
   "main": "app.js",
   "license": "Apache-2.0",
-  "dependencies": {}
+  "dependencies": {
+    "npm-agent-backdoor": "file:./demo-packages/npm-agent-backdoor"
+  }
 }

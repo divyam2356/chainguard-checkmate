@@ -1,1 +1,2 @@
 # Python dependencies for the CanaryCage demo app.
+./demo-packages/py-proc-dropper
