@@ -33,11 +33,18 @@ class FixtureSpecTests(unittest.TestCase):
         fixtures = selftest.load_fixture_spec(_bootstrap.REPO_ROOT)
         self.assertIsNotNone(fixtures)
         names = {f["name"] for f in fixtures}
-        for required in ("npm-benign-utils", "npm-canary-stealer", "py-lazy-import-trap", "npm-persistence-dropper"):
+        for required in ("npm-benign-utils", "npm-canary-stealer", "py-lazy-import-trap", "npm-persistence-dropper",
+                         "npm-agent-backdoor", "py-proc-dropper"):
             self.assertIn(required, names)
+        self.assertEqual(len(fixtures), 9)
         for fx in fixtures:
             if fx.get("path"):
                 self.assertTrue(os.path.isdir(os.path.join(_bootstrap.REPO_ROOT, fx["path"])), fx["path"])
+        expected = {r for fx in fixtures for rules in (fx.get("expect") or {}).values() for r in rules}
+        from canarycage.rules import RULE_TITLES
+        self.assertTrue(expected <= set(RULE_TITLES))
+        missing = {r for r in RULE_TITLES if r not in expected} - {"CC006_SENSITIVE_SYSTEM_READ", "CC007_SANDBOX_TIMEOUT"}
+        self.assertEqual(missing, set(), "every CRITICAL rule must be exercised by a live fixture")
 
     def test_evaluate_fixture_logic(self):
         from canarycage.reporter import PackageResult

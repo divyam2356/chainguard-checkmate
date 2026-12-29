@@ -48,10 +48,7 @@ class PlantTests(unittest.TestCase):
         for path in ctx.planted:
             with open(path, encoding="utf-8") as fh:
                 content = fh.read()
-            if path in ctx.gated_files:
-                label = f"file:{path}"
-            else:
-                label = "file:~/" + path[len(self.home) + 1:]
+            label = "file:~/" + path[len(self.home) + 1:]
             hits = cm.find_needles(content.encode(), ctx.needles)
             self.assertIn(label, {h.label for h in hits}, path)
 

@@ -34,6 +34,7 @@ from .strace_parser import parse_trace_file
 STRACE_SYSCALLS = (
     "execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir",
     "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "chmod", "fchmod", "fchmodat", "fchmodat2", "memfd_create",
     "connect", "socket", "sendto", "sendmsg", "sendmmsg", "recvfrom", "recvmsg",
     "write", "writev", "clone", "clone3", "fork", "vfork",
 )
@@ -483,7 +484,8 @@ def create_runtime(repo_root: str, cfg: Config, ephemeral: bool, ecosystems: set
             uid = gid = None
     extra = ["/root"] if is_root and ephemeral and det_home != "/root" else []
     ctx = canary_mod.plant_canaries(det_home, os.path.join(run_dir, "cfg"), extra_homes=extra,
-                                    watch_system=is_root and ephemeral, run_id=run_id)
+                                    watch_system=is_root and ephemeral, run_id=run_id,
+                                    repo_root=repo_root, site_dirs=system_site_dirs())
     if uid is not None:
         canary_mod.chown_tree(det_home, uid, gid)
     ctx.uid, ctx.gid, ctx.user = uid, gid, user
@@ -642,16 +644,16 @@ def _run_phase(rt: Runtime, cfg: Config, change: Any, phase: str, idx: int, scra
     err_path = os.path.join(rt.traces_dir, tag + ".stderr")
     cmd = build_strace_cmd(rt.caps, trace, command, rt.run_as)
     nproc = max(64, cfg.max_processes * 4) if rt.run_as else None
-    baseline = rt.canary.baselines
+    baseline = rt.canary
     rc, timed_out, dur = run_traced(cmd, env, scratch, timeout, out_path, err_path, _preexec(netns, nproc))
     ph = PhaseRun(phase, command=[os.path.basename(command[0])] + command[1:3], exit_code=rc, timed_out=timed_out,
                   duration_sec=dur)
     killed = kill_leftovers(rt.run_id, rt.uid if rt.run_as else None)
     if killed:
         ph.notes.append(f"killed {killed} leftover background process(es)")
-    changes = canary_mod.compare(baseline)
+    changes = baseline.integrity_changes()
     if changes:
-        canary_mod.restore(baseline, [p for p, _ in changes])
+        baseline.restore_changes(changes)
     if not os.path.exists(trace):
         ph.notes.append("strace produced no trace log")
         result.notes.append(f"{phase}: strace failed to start (exit {rc}); see stderr")
@@ -679,9 +681,39 @@ def _run_phase(rt: Runtime, cfg: Config, change: Any, phase: str, idx: int, scra
         max_processes=cfg.max_processes, baseline_changes=changes, script_resolver=resolver,
         protected_paths=[rt.traces_dir, os.path.join(rt.run_dir, "cfg"), os.path.join(rt.repo_root, ".chainguard"),
                          *_bundle_paths()],
+        site_dirs=[os.path.join(scratch, "site").replace("\\", "/")],
+        installed_pth=installed_pth_files(os.path.join(scratch, "site")) if phase == "install" else {},
     )
     result.findings.extend(evaluate_phase(inp, change))
     return ph
+
+
+def installed_pth_files(site_dir: str, limit: int = 50) -> dict[str, bytes]:
+    """`.pth` files at the top of a `pip install --target` directory (fresh per package)."""
+    out: dict[str, bytes] = {}
+    try:
+        names = sorted(os.listdir(site_dir))
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(site_dir, n)
+        if n.endswith(".pth") and os.path.isfile(p) and not os.path.islink(p):
+            out[p.replace("\\", "/")] = _read_capped(p, 64 * 1024)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def system_site_dirs() -> list[str]:
+    """Interpreter site-packages directories, watched for new `.pth` startup hooks."""
+    import site
+    import sysconfig
+
+    dirs: list[str] = []
+    for d in [sysconfig.get_paths().get("purelib"), sysconfig.get_paths().get("platlib"), *getattr(site, "getsitepackages", lambda: [])()]:
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    return dirs
 
 
 def _tail(data: bytes, lines: int = 12, width: int = 240) -> str:

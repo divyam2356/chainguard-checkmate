@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>CanaryCage Firedrill · Incident triage and egress policy</title>
+  <meta name="description" content="Triage CanaryCage detonation reports and build .canarycage.json egress policies. Runs entirely in your browser.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111827'/%3E%3Cpath d='M9 22V12a7 7 0 0 1 14 0v10' fill='none' stroke='%23fbbf24' stroke-width='2.5'/%3E%3Cpath d='M9 22h14M13 12v10M19 12v10' stroke='%23fbbf24' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script src="sample-reports.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="8"></rect>
+        <path d="M9 22V12a7 7 0 0 1 14 0v10" fill="none"></path>
+        <path d="M9 22h14M13 12v10M19 12v10"></path>
+      </svg>
+      <div>
+        <span class="brand-name">CanaryCage</span>
+        <span class="brand-sub">Firedrill console</span>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Workflows">
+      <button class="tab" role="tab" id="tab-triage" aria-controls="view-triage" aria-selected="true">Incident triage</button>
+      <button class="tab" role="tab" id="tab-policy" aria-controls="view-policy" aria-selected="false" tabindex="-1">Policy &amp; egress builder</button>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-pressed="false" aria-label="Switch to dark mode" title="Toggle dark mode">
+      <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"></path></svg>
+    </button>
+  </header>
+
+  <main id="main">
+    <!-- Workflow 1: incident triage -->
+    <section id="view-triage" class="view" role="tabpanel" aria-labelledby="tab-triage">
+      <div class="section-head">
+        <div>
+          <h1>Incident triage</h1>
+          <p class="muted">Pick a detonation report, filter findings, follow the process lineage, and copy the fix.</p>
+        </div>
+        <button class="btn btn-ghost" id="toggle-loader" type="button" aria-expanded="false" aria-controls="loader">Load your own report</button>
+      </div>
+
+      <div class="sample-row" id="sample-row" role="group" aria-label="Example reports"></div>
+
+      <div class="card loader" id="loader" hidden>
+        <h2 class="card-title">Load a CanaryCage JSON report</h2>
+        <p class="muted small">Produce one with <code>python3 canarycage/cli.py --format json</code> or <code>--json-out report.json</code>. Nothing leaves your browser.</p>
+        <div class="loader-grid">
+          <label class="dropzone" id="dropzone">
+            <input type="file" id="file-input" accept=".json,application/json">
+            <span class="dropzone-title">Choose or drop a .json file</span>
+            <span class="muted small">Up to 10 MB</span>
+          </label>
+          <div class="paste">
+            <label for="paste-input" class="field-label">Or paste JSON</label>
+            <textarea id="paste-input" rows="6" spellcheck="false" placeholder='{"schema": "canarycage-report/v1", ...}'></textarea>
+            <div class="row-end"><button class="btn btn-primary" id="paste-load" type="button">Load pasted report</button></div>
+          </div>
+        </div>
+        <p class="form-error" id="loader-error" role="alert" hidden></p>
+      </div>
+
+      <div class="card summary" id="summary" aria-live="polite"></div>
+
+      <div class="triage-grid">
+        <aside class="card panel" aria-labelledby="pkg-title">
+          <h2 class="card-title" id="pkg-title">Packages</h2>
+          <ul class="pkg-list" id="pkg-list"></ul>
+          <h2 class="card-title spaced">Filters</h2>
+          <label class="field-label" for="search">Search</label>
+          <input type="search" id="search" class="input" placeholder="path, package, syscall…" autocomplete="off">
+          <span class="field-label" id="sev-label">Severity</span>
+          <div class="segmented" id="severity-filter" role="radiogroup" aria-labelledby="sev-label"></div>
+          <span class="field-label" id="rule-label">Rules</span>
+          <div class="chips" id="rule-filter" role="group" aria-labelledby="rule-label"></div>
+          <button class="btn btn-link" id="clear-filters" type="button">Clear filters</button>
+        </aside>
+
+        <section class="card panel" aria-labelledby="findings-title">
+          <div class="panel-head">
+            <h2 class="card-title" id="findings-title">Findings</h2>
+            <span class="muted small" id="findings-count"></span>
+          </div>
+          <div class="active-filter" id="pid-filter" hidden></div>
+          <ul class="finding-list" id="finding-list"></ul>
+        </section>
+
+        <section class="card panel detail" id="detail" aria-labelledby="detail-title" tabindex="-1">
+          <h2 class="card-title" id="detail-title">Details</h2>
+          <div id="detail-body"><p class="muted">Select a finding to see its syscall evidence, process lineage and fix.</p></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Workflow 2: policy and egress builder -->
+    <section id="view-policy" class="view" role="tabpanel" aria-labelledby="tab-policy" hidden>
+      <div class="section-head">
+        <div>
+          <h1>Policy &amp; egress builder</h1>
+          <p class="muted">Allow extra registries, tune limits, and copy the matching <code>.canarycage.json</code> and <code>ci.yaml</code> egress list.</p>
+        </div>
+      </div>
+      <div class="policy-grid">
+        <form class="card" id="policy-form" novalidate>
+          <h2 class="card-title">Allowed egress hosts</h2>
+          <p class="muted small">Registries are always allowed during install. Imports never get network access.</p>
+          <ul class="host-list" id="builtin-hosts" aria-label="Built-in registry hosts"></ul>
+          <div class="host-add">
+            <label class="sr-only" for="host-input">Host to allow</label>
+            <input class="input mono" id="host-input" placeholder="npm.pkg.github.com or *.corp.example.com" autocomplete="off" spellcheck="false">
+            <button class="btn btn-primary" id="host-add" type="submit">Add host</button>
+          </div>
+          <p class="form-error" id="host-error" role="alert" hidden></p>
+          <ul class="host-list" id="custom-hosts" aria-label="Custom allowed hosts"></ul>
+
+          <h2 class="card-title spaced">Behaviour</h2>
+          <label class="switch"><input type="checkbox" id="opt-fail-on-warning"><span class="switch-ui" aria-hidden="true"></span><span><strong>fail_on_warning</strong><span class="muted small block">Block the PR on WARNING findings too.</span></span></label>
+          <label class="switch"><input type="checkbox" id="opt-import-phase" checked><span class="switch-ui" aria-hidden="true"></span><span><strong>enable_import_phase</strong><span class="muted small block">Import every package in an isolated network namespace.</span></span></label>
+          <label class="switch"><input type="checkbox" id="opt-lockfiles" checked><span class="switch-ui" aria-hidden="true"></span><span><strong>scan_lockfiles</strong><span class="muted small block">Detonate new transitive packages from package-lock.json.</span></span></label>
+
+          <h2 class="card-title spaced">Limits</h2>
+          <div class="limits">
+            <label class="field"><span class="field-label">install_timeout_sec</span><input class="input" type="number" id="opt-install-timeout" min="5" max="3600" value="90"></label>
+            <label class="field"><span class="field-label">import_timeout_sec</span><input class="input" type="number" id="opt-import-timeout" min="2" max="600" value="15"></label>
+            <label class="field"><span class="field-label">max_packages_per_pr</span><input class="input" type="number" id="opt-max-packages" min="1" max="500" value="25"></label>
+          </div>
+          <label class="field"><span class="field-label">ignore_packages (comma separated, e.g. <code>lodash, pypi:requests</code>)</span><input class="input mono" id="opt-ignore" autocomplete="off" spellcheck="false"></label>
+          <p class="form-error" id="limits-error" role="alert" hidden></p>
+          <button class="btn btn-link" id="policy-reset" type="button">Reset to defaults</button>
+        </form>
+
+        <div class="previews">
+          <div class="card">
+            <div class="panel-head">
+              <h2 class="card-title"><code>.canarycage.json</code></h2>
+              <div class="btn-row">
+                <button class="btn btn-ghost" type="button" data-copy="json-preview">Copy</button>
+                <button class="btn btn-ghost" type="button" id="download-json">Download</button>
+              </div>
+            </div>
+            <p class="muted small">Commit it at the repository root. Only settings that differ from the defaults are written.</p>
+            <pre class="code" id="json-preview" tabindex="0"></pre>
+          </div>
+          <div class="card">
+            <div class="panel-head">
+              <h2 class="card-title"><code>.chainguard/ci.yaml</code> egress</h2>
+              <div class="btn-row">
+                <button class="btn btn-ghost" type="button" data-copy="yaml-preview">Copy</button>
+                <button class="btn btn-ghost" type="button" id="download-yaml">Download</button>
+              </div>
+            </div>
+            <p class="muted small">Replace the <code>network:</code> block under <code>checks.canarycage</code>. Chainguard Checks blocks any host missing here, even if CanaryCage allows it.</p>
+            <pre class="code" id="yaml-preview" tabindex="0"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer muted small">
+    CanaryCage Firedrill runs locally in your browser. Reports are never uploaded. Not part of the Chainguard check itself.
+  </footer>
+  <div class="sr-only" id="live" aria-live="polite"></div>
+</body>
+</html>

@@ -39,3 +39,8 @@
 - Phase B: only loopback; resolver:53 attempt with no visible query = WARNING.
 - Known native-build hosts = CC003 WARNING from lifecycle scripts. CC007 = WARNING. Scanner errors exit 2; CRITICAL exit 1.
 - The running zipapp is a CC005 protected path.
+- CC008 /proc scraping and CC009 drop-and-exec added; CC004 no longer covers executing dropped files (moved to CC009).
+- CC005 also covers agent/IDE/git-hook/CI/.pth locations anywhere (checked before the sandbox allowlist), plus snapshot diffs of watched dirs.
+- ~/.git-credentials is now a gated canary (only package code counts). DNS QNAMEs are matched with dots stripped; base32 and DNS-only 12-char core needles added.
+- dashboard/ is static and never bundled; samples are generated from the real engine (scripts/build_dashboard_samples.py).
+- Embedded scripts ~101 KB each (cap 120,000).

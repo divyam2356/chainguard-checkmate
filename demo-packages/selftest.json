@@ -17,7 +17,7 @@
       "ecosystem": "npm",
       "name": "npm-persistence-dropper",
       "path": "demo-packages/npm-persistence-dropper",
-      "expect": {"install": ["CC004_SUSPICIOUS_EXEC", "CC005_FS_PERSISTENCE"]}
+      "expect": {"install": ["CC004_SUSPICIOUS_EXEC", "CC005_FS_PERSISTENCE", "CC009_DROP_AND_EXEC"]}
     },
     {
       "ecosystem": "pypi",
@@ -43,6 +43,20 @@
       "name": "six",
       "target": "six==1.16.0",
       "must_pass": true
+    },
+    {
+      "ecosystem": "npm",
+      "name": "npm-agent-backdoor",
+      "path": "demo-packages/npm-agent-backdoor",
+      "expect": {"install": ["CC001_CANARY_FILE_ACCESS", "CC002_CANARY_EXFILTRATION", "CC003_UNAUTHORIZED_EGRESS", "CC005_FS_PERSISTENCE"]},
+      "expect_clean_phases": ["import"]
+    },
+    {
+      "ecosystem": "pypi",
+      "name": "py-proc-dropper",
+      "path": "demo-packages/py-proc-dropper",
+      "expect": {"import": ["CC005_FS_PERSISTENCE", "CC008_PROC_MEMORY_SCRAPE", "CC009_DROP_AND_EXEC"]},
+      "expect_clean_phases": ["install"]
     }
   ]
 }

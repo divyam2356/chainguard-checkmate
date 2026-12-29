@@ -165,6 +165,53 @@ class GitDetectionTests(unittest.TestCase):
         bogus = resolve_base(self.repo, env={"CHAINGUARD_BASE_REVISION": "0" * 40})
         self.assertEqual(bogus.how, "HEAD^1 (merge commit)")
 
+    def test_lockfile_v2_nested_upgrade_and_new_transitive_with_exact_lines(self):
+        """Lockfile-only change (no package.json edit): a nested dep is upgraded and a new one appears."""
+        def lock(entries):
+            return json.dumps({"name": "app", "lockfileVersion": 2, "requires": True,
+                               "packages": {"": {"dependencies": {"a": "^1.0.0"}}, **entries}}, indent=2) + "\n"
+
+        base = {"node_modules/a": {"version": "1.0.0", "dependencies": {"b": "^2.0.0"}},
+                "node_modules/a/node_modules/b": {"version": "2.0.0"}}
+        self.write("package.json", json.dumps({"dependencies": {"a": "^1.0.0"}}, indent=2))
+        self.write("package-lock.json", lock(base))
+        self.commit("base")
+        head = dict(base)
+        head["node_modules/a/node_modules/b"] = {"version": "2.0.1", "dependencies": {"c": "1.0.0"}}
+        head["node_modules/c"] = {"version": "1.0.0", "resolved": "https://registry.npmjs.org/c/-/c-1.0.0.tgz"}
+        head["node_modules/local-link"] = {"version": "0.0.1", "resolved": "file:../x", "link": True}
+        text = lock(head)
+        self.write("package-lock.json", text)
+        self.commit("lock bump")
+        res = detect_changes(self.repo, Config(), env={})
+        got = {c.name: c for c in res.changes}
+        self.assertEqual(set(got), {"b", "c"})
+        lines = text.splitlines()
+        for name, key, old in (("b", '"node_modules/a/node_modules/b"', "2.0.0"), ("c", '"node_modules/c"', None)):
+            c = got[name]
+            self.assertTrue(c.transitive)
+            self.assertEqual((c.manifest_path, c.old_specifier, c.resolved_install_target),
+                             ("package-lock.json", old, f"{name}@{c.specifier}"))
+            self.assertIn(key, lines[c.line_number - 1], name)
+        self.assertEqual(got["b"].change_type, "upgraded")
+        self.assertEqual(got["c"].change_type, "added")
+
+    def test_lockfile_in_monorepo_subdir(self):
+        self.write("README.md", "x")
+        self.commit("base")
+        self.write("apps/web/package-lock.json", json.dumps(
+            {"lockfileVersion": 3, "packages": {"": {}, "node_modules/left-pad": {"version": "1.3.0"}}}, indent=2))
+        self.commit("lock")
+        res = detect_changes(self.repo, Config(), env={})
+        self.assertEqual([(c.name, c.location) for c in res.changes], [("left-pad", "apps/web/package-lock.json:5")])
+
+    def test_scan_lockfiles_can_be_disabled(self):
+        self.write("README.md", "x")
+        self.commit("base")
+        self.write("package-lock.json", json.dumps({"lockfileVersion": 3, "packages": {"node_modules/x": {"version": "1"}}}))
+        self.commit("lock")
+        self.assertEqual(detect_changes(self.repo, Config(scan_lockfiles=False), env={}).changes, [])
+
     def test_lockfile_transitive_and_covered(self):
         lock = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/a": {"version": "1.0.0"}}}
         self.write("package.json", json.dumps({"dependencies": {"a": "1.0.0"}}))

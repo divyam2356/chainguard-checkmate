@@ -248,15 +248,15 @@ class CC004Tests(unittest.TestCase):
         self.assertTrue(any("base64" in x.detail for x in f))
         self.assertTrue(any("wget" in x.detail for x in f))
 
-    def test_exec_of_dropped_tmp_file(self):
+    def test_exec_of_dropped_tmp_file_is_cc009_not_cc004(self):
         lines = NPM_ROOT + lifecycle() + [
             '300  openat(AT_FDCWD, "/tmp/drop.sh", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 5',
             "300  clone(child_stack=NULL, flags=SIGCHLD) = 301",
             '301  execve("/tmp/drop.sh", ["/tmp/drop.sh"], 0x1 /* 1 vars */) = 0',
         ]
-        f = [x for x in run(lines) if x.rule_id == "CC004_SUSPICIOUS_EXEC"]
-        self.assertEqual(len(f), 1)
-        self.assertIn("written during detonation", f[0].detail)
+        f = run(lines)
+        self.assertEqual(rules_of(f), {"CC009_DROP_AND_EXEC"})
+        self.assertIn("then executed it", f[0].detail)
 
     def test_obfuscated_inline_node(self):
         lines = NPM_ROOT + lifecycle() + [
@@ -314,7 +314,7 @@ class CC006CC007Tests(unittest.TestCase):
                                           '300  openat(AT_FDCWD, "/proc/self/environ", O_RDONLY) = 4',
                                           '300  openat(AT_FDCWD, "/proc/1/environ", O_RDONLY) = -1 EACCES (Permission denied)']
         f = run(lines)
-        self.assertEqual(len(f), 1)
+        self.assertEqual([(x.rule_id, x.severity) for x in f], [("CC008_PROC_MEMORY_SCRAPE", CRITICAL)])
         self.assertIn("PID 1", f[0].detail)
 
     def test_timeout_and_process_limit(self):

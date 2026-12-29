@@ -26,7 +26,7 @@ import time  # noqa: E402
 from canarycage import __version__  # noqa: E402
 from canarycage.config import ConfigError, is_ephemeral, load_config  # noqa: E402
 from canarycage.diff_detector import DependencyChange, detect_changes, find_repo_root  # noqa: E402
-from canarycage.reporter import EXIT_SCANNER_ERROR, Report, default_json_path, emit, escape_data  # noqa: E402
+from canarycage.reporter import EXIT_SCANNER_ERROR, Report, default_json_path, emit, escape_data, to_json, write_json  # noqa: E402
 
 SKIP_LINE = "[CanaryCage] No new or upgraded Node.js/Python dependencies in this PR. Skipping detonation."
 
@@ -52,7 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", help="repository root (default: git toplevel of the current directory)")
     p.add_argument("--config", help="path to a JSON config file (default: <repo>/.canarycage.json; "
                                     "CANARYCAGE_<KEY> environment variables override it)")
-    p.add_argument("--json-out", default=None, help=f"JSON report path (default: {default_json_path()})")
+    p.add_argument("--json-out", default=None, metavar="PATH",
+                   help=f"write the structured JSON report to PATH (default after a detonation: {default_json_path()})")
+    p.add_argument("--format", choices=["text", "json"], default="text",
+                   help="stdout format: text (log report + PR annotations) or json (the JSON report only; "
+                        "progress lines go to stderr)")
     p.add_argument("--strict", action="store_true", help="fail on WARNING findings too")
     p.add_argument("--dry-run", action="store_true", help="list the dependencies that would be detonated, then exit")
     p.add_argument("--allow-local-detonation", action="store_true",
@@ -77,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     at.add_argument("--allowed-host", action="append", default=[])
     at.add_argument("--resolver", action="append", default=[])
     at.add_argument("--package", default="(trace)")
+    at.add_argument("--format", choices=["text", "json"], default="text")
+    at.add_argument("--json-out", default=None, metavar="PATH")
     pc = sub.add_parser("plant-canaries", help="debug: plant canaries in a directory")
     pc.add_argument("--home", required=True)
     return p
@@ -143,7 +149,7 @@ def cmd_analyze_trace(args) -> int:
     inp = PhaseInput(args.phase, res, ctx, pol, args.scratch or args.root_cwd)
     report = Report(base_desc=f"trace {os.path.basename(args.file)}")
     report.results.append(PackageResult(change, evaluate_phase(inp, change)))
-    return emit(report, sys.stdout)
+    return emit(report, sys.stdout, args.json_out, args.format)
 
 
 def cmd_plant(args) -> int:
@@ -163,9 +169,22 @@ def cmd_plant(args) -> int:
 # --------------------------------------------------------------------------
 
 
+_LOG = sys.stdout  # progress/annotation lines; stderr when --format json keeps stdout pure JSON
+
+
 def _print(msg: str) -> None:
-    sys.stdout.write(msg + "\n")
-    sys.stdout.flush()
+    _LOG.write(msg + "\n")
+    _LOG.flush()
+
+
+def _export_early(args, report: Report, code: int) -> int:
+    """Early exits (nothing to detonate, non-Linux, dry run) still honour --json-out/--format json."""
+    if args.json_out:
+        write_json(report, args.json_out)
+    if args.format == "json":
+        sys.stdout.write(json.dumps(to_json(report), indent=2, default=str) + "\n")
+        sys.stdout.flush()
+    return code
 
 
 def run_scan(args, env: dict[str, str]) -> int:
@@ -189,35 +208,39 @@ def run_scan(args, env: dict[str, str]) -> int:
     if det.config_modified:
         _print("::notice title=CanaryCage::This PR changes .canarycage.json, so its own settings (allowed hosts, "
                "ignored packages) apply to this run. Protect .canarycage.json with CODEOWNERS review.")
+    base_desc = (det.base.how + (f" ({det.base.sha[:12]})" if det.base.sha else "")) if det.base else "unknown"
     if not det.changes:
         _print(SKIP_LINE)
-        return 0
+        return _export_early(args, Report(base_desc=base_desc, notices=[SKIP_LINE]), 0)
 
-    base_desc = det.base.how + (f" ({det.base.sha[:12]})" if det.base and det.base.sha else "")
     _print(f"[CanaryCage] {len(det.changes)} new/upgraded dependencies to detonate (base: {base_desc}):")
     for c in det.changes:
         extra = f" (was {c.old_specifier})" if c.old_specifier else ""
         _print(f"  - {c.ecosystem}:{c.name} {c.specifier}{extra} at {c.location}")
     for c in det.covered:
         _print(f"  = {c.ecosystem}:{c.name}@{c.specifier} at {c.location} (covered by its parent's detonation)")
-    if args.dry_run:
-        return 0
-
     report = Report(base_desc=base_desc, fail_on_warning=cfg.fail_on_warning)
     report.skipped = [f"{c.ecosystem}:{c.name} at {c.location}: max_packages_per_pr ({cfg.max_packages_per_pr}) reached"
                       for c in det.truncated]
+    if args.dry_run:
+        report.skipped += [f"{c.ecosystem}:{c.name} {c.specifier} at {c.location}: dry run" for c in det.changes]
+        return _export_early(args, report, 0)
     if not sys.platform.startswith("linux"):
-        _print("::warning title=CanaryCage::Detonation needs Linux with strace; dependencies were listed but not "
-               "detonated. Chainguard Checks runs this on Linux.")
-        return 0
+        msg = ("Detonation needs Linux with strace; dependencies were listed but not detonated. "
+               "Chainguard Checks runs this on Linux.")
+        _print(f"::warning title=CanaryCage::{msg}")
+        report.warnings.append(msg)
+        return _export_early(args, report, 0)
     if not is_ephemeral(env) and not args.allow_local_detonation:
-        _print("::warning title=CanaryCage::Not running in a disposable CI VM, so untrusted packages were not executed. "
+        msg = ("Not running in a disposable CI VM, so untrusted packages were not executed. "
                "Re-run with --allow-local-detonation to detonate with a scratch HOME.")
-        return 0
+        _print(f"::warning title=CanaryCage::{msg}")
+        report.warnings.append(msg)
+        return _export_early(args, report, 0)
     if not shutil.which("strace"):
         report.errors.append("strace not found on PATH; add 'strace' to environment.packages in .chainguard/ci.yaml")
         report.duration_sec = time.monotonic() - t0
-        return emit(report, sys.stdout, args.json_out or default_json_path())
+        return emit(report, sys.stdout, args.json_out or default_json_path(), args.format)
 
     from canarycage import sandbox
 
@@ -251,7 +274,7 @@ def run_scan(args, env: dict[str, str]) -> int:
     if report.skipped:
         report.warnings.append(f"{len(report.skipped)} dependencies were not detonated (see [SKIPPED] lines)")
     report.duration_sec = time.monotonic() - t0
-    return emit(report, sys.stdout, args.json_out or default_json_path())
+    return emit(report, sys.stdout, args.json_out or default_json_path(), args.format)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -261,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     args = build_parser().parse_args(argv)
+    global _LOG
+    _LOG = sys.stderr if getattr(args, "format", "text") == "json" else sys.stdout
     env = dict(os.environ)
     if args.command == "parse-trace":
         return cmd_parse_trace(args)

@@ -317,6 +317,7 @@ class Payload:
     remote: tuple[str, int] | None
     proto: str
     direction: str  # out | in
+    dns: bool = False  # decoded as a DNS message
 
 
 @dataclass
@@ -358,10 +359,10 @@ def _iov_payloads(text: str) -> list[bytes]:
     return msgs
 
 
-def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: str, direction: str) -> None:
+def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: str, direction: str) -> bool:
     msg = parse_dns_message(data, tcp=proto.startswith("TCP"))
     if msg is None:
-        return
+        return False
     if not msg.is_response and direction == "out":
         for name, qtype in msg.questions:
             facts.dns_queries.append(DnsQuery(ev, name.lower(), qtype, remote))
@@ -376,6 +377,7 @@ def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: s
                 for n in qnames | {owner.lower()}:
                     facts.ip_names.setdefault(value, set()).add(n)
                     facts.name_ips.setdefault(n, set()).add(value)
+    return True
 
 
 def extract_network(events: list[SyscallEvent]) -> NetFacts:
@@ -417,9 +419,10 @@ def extract_network(events: list[SyscallEvent]) -> NetFacts:
         else:
             datas = [s for s in string_literals(ev.args[1])] if len(ev.args) >= 2 else []
         for data in datas:
-            facts.payloads.append(Payload(ev, data, remote, proto, direction))
+            payload = Payload(ev, data, remote, proto, direction)
+            facts.payloads.append(payload)
             if remote and remote[1] == 53:
-                _record_dns(facts, ev, data, remote, proto, direction)
+                payload.dns = _record_dns(facts, ev, data, remote, proto, direction)
             if direction == "out" and remote:
                 sni = parse_tls_sni(data)
                 host = sni or parse_http_target(data)
