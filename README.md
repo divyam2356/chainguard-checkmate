@@ -7,6 +7,25 @@ Static scanners miss zero-day supply-chain malware: base64-wrapped `postinstall`
 - Low noise. It uses canary files that no package manager opens, plus process-ancestry taint that separates `npm`/`pip` internals from package code.
 - Actionable. Findings appear as annotations on the manifest line in the PR, with the syscall, the process chain, and a fix.
 
+## Who it's for
+
+Any team on GitHub that uses Chainguard Checks and takes npm or PyPI dependencies, whether added by hand, by Dependabot/Renovate, or by an AI coding agent. It answers the review question "what does this new package actually do when it's installed and imported?" before the PR merges. It needs no change to your build, and Go, Rust or docs-only repositories just get a one-line pass.
+
+## What it catches
+
+| Attack | How CanaryCage sees it | Rule |
+| --- | --- | --- |
+| Credential theft from developer tokens and keys | Reads of planted `~/.npmrc`, `~/.pypirc`, `~/.git-credentials` (package code only), `~/.ssh/*`, `~/.aws/credentials`, `~/.kube/config`, `~/.docker/config.json`, `~/.pgpass` | CC001 |
+| Exfiltration, including covert DNS tunneling | A decoy secret (raw, hex, URL, base64/base64url/base32) in a socket payload, a DNS query name split across labels, argv, output, or a staged file | CC002 |
+| Phoning home | Connections, DNS lookups, TLS SNI or HTTP `Host` for anything except the registries; any network use at import time | CC003 |
+| Droppers and loaders | `curl`/`wget`/`nc`, `base64 -d \| sh`, `/dev/tcp`, `eval` of decoded data | CC004 |
+| Persistence, including AI agent and IDE backdoors | Writes to `.claude/`, `.cursor/`, `.mcp.json`, `.vscode/tasks.json`, `.git/hooks/`, `.github/workflows/`, Python `.pth` startup hooks, shell rc files, `/etc`, repo source | CC005 |
+| CI secret scraping | Opening `/proc/<pid>/environ` or `/proc/<pid>/mem` of another process | CC008 |
+| Drop-and-execute | Writing or `chmod +x`'ing a file in `/tmp`, `/var/tmp`, `/dev/shm` or a home folder and running it; fileless `memfd` execution | CC009 |
+| Malware hidden in a transitive dependency | New or upgraded entries in `package-lock.json` (formats 1 to 3), attributed to their exact lockfile line | all rules |
+
+Install-time code (`preinstall`/`postinstall`, PEP 517 build hooks) and import-time code are both executed, so a package that stays quiet until imported is still caught.
+
 ## Install in 3 steps
 
 1. Copy one file into your repository.
@@ -17,16 +36,58 @@ Static scanners miss zero-day supply-chain malware: base64-wrapped `postinstall`
    cp .chainguard/ci.yaml /path/to/your/repo/.chainguard/ci.yaml
    ```
    PowerShell: `New-Item -ItemType Directory -Force C:\path\to\repo\.chainguard; Copy-Item .chainguard\ci.yaml C:\path\to\repo\.chainguard\ci.yaml`.
-   The checks appear as `presubmit / ci / canarycage`.
+   The checks appear as `presubmit / ci / canarycage`. No edits are needed.
 
-   **Repository that already has a `.chainguard/ci.yaml`:** don't overwrite it. Merge these parts of CanaryCage's `ci.yaml` into your file:
+   **Repository that already has a `.chainguard/ci.yaml`:** don't overwrite it. Merge CanaryCage's packages and its check block into your file:
    - Under `environment.packages`, add any of `python-3.13`, `py3.13-pip`, `nodejs-22`, `npm`, `strace`, `git` and `ca-certificates-bundle` that you don't already list. Every check in the file gets these packages.
-   - Under `checks:`, paste the whole `canarycage:` block (and `canarycage-selftest:` if you want it) unchanged, including its `script`, `timeout` and `network.egress`. The script carries the embedded engine, so it must be copied byte for byte. Keep its 6-space indentation.
+   - Under `checks:`, paste the whole `canarycage:` block unchanged, including its `script`, `timeout` and `network.egress`. The script carries the embedded engine, so it must be copied byte for byte with its indentation.
    - If your file uses `environment.image` instead of `packages`, the image must provide those tools.
+
+   The result looks like this (the `script` body is abbreviated here):
+
+   ```yaml
+   version: 1
+   environment:
+     packages:
+       - go                       # yours
+       - python-3.13              # added for CanaryCage
+       - py3.13-pip
+       - nodejs-22
+       - npm
+       - strace
+       - git
+       - ca-certificates-bundle
+   checks:
+     test:                        # your existing checks stay as they are
+       cmd: go test ./...
+     canarycage:                  # copied unchanged from CanaryCage's ci.yaml
+       description: >-
+         Detonates every Node.js and Python dependency that this pull request adds or upgrades ...
+       shell: python-3.13
+       script: |
+         # CanaryCage loader (generated). Verifies and unpacks the bundled zipapp, then runs it.
+         import base64, hashlib, os, subprocess, sys, tempfile
+         PAYLOAD = """
+         UEsDBBQAAAAIAAAAIQ...    # ~100 KB of base64, copy it exactly
+         """
+         ...
+       timeout: 30m
+       network:
+         egress:
+           - registry.npmjs.org
+           - pypi.org
+           - files.pythonhosted.org
+   ```
+
+   If `checks:` is the last top-level key in your file, this appends the block exactly (it stops before `canarycage-selftest`, which you don't need):
+
+   ```bash
+   awk '/^  canarycage:$/{p=1} /^  canarycage-selftest:$/{p=0} p' canarycage-repo/.chainguard/ci.yaml >> .chainguard/ci.yaml
+   ```
 2. Validate offline: `chainctl checks validate .` (see [Validate](#validate-the-configuration)).
 3. Commit, push, and open a pull request. The `canarycage` check runs on every PR. To block merges, require **Chainguard Checks (presubmit)** in your branch protection rule.
 
-Nothing else is needed. In this repository, `canarycage/` is the engine source, `scripts/build_check_yaml.py` bundles it into the YAML, and `tests/` and `demo-packages/` are for development and demos.
+Nothing else is needed. `canarycage-selftest`, the second check in the file, never runs on normal pull requests: it runs only when someone adds the label `ci/run:canarycage-selftest`, and in repositories without CanaryCage's `tests/` and `demo-packages/` it just prints skip lines. In this repository, `canarycage/` is the engine source, `scripts/build_check_yaml.py` bundles it into the YAML, `tests/` and `demo-packages/` are for development and demos, and `dashboard/` is an optional standalone UI that the check never uses.
 
 ### What the YAML does at runtime
 
@@ -96,7 +157,26 @@ Chainguard Checks blocks everything else at the VM boundary. CanaryCage still se
 
 ## Configuration (optional)
 
-CanaryCage works without any configuration. To change defaults, add `.canarycage.json` at the repository root, set `CANARYCAGE_<KEY>` environment variables, or both. Environment variables override the file.
+CanaryCage works without any configuration. The common customization is a private registry, which needs two lines because two layers enforce egress:
+
+```yaml
+# .chainguard/ci.yaml: let the VM reach the host (Chainguard Checks blocks everything else)
+    network:
+      egress:
+        - registry.npmjs.org
+        - pypi.org
+        - files.pythonhosted.org
+        - npm.pkg.github.com        # added
+```
+
+```json
+// .canarycage.json at the repository root: tell CanaryCage the traffic is expected
+{ "allowed_hosts": ["npm.pkg.github.com"] }
+```
+
+The dashboard's Policy & egress builder generates both snippets.
+
+To change other defaults, add `.canarycage.json` at the repository root, set `CANARYCAGE_<KEY>` environment variables, or both. Environment variables override the file.
 
 ```json
 { "allowed_hosts": ["npm.pkg.github.com"], "fail_on_warning": true }
@@ -132,7 +212,7 @@ List variables are comma- or space-separated. Booleans accept `true`/`false`, `1
 
 ## Self-test check
 
-`canarycage-selftest` runs only when requested: add the label `ci/run:canarycage-selftest` to a PR. It does three things:
+`canarycage-selftest` never runs on its own. It runs only when someone adds the label `ci/run:canarycage-selftest` to a PR, so copying `.chainguard/ci.yaml` into another repository never triggers it. It does three things:
 
 1. Prints a platform probe: architecture, strace features, network namespace support, resolver, and how a blocked connect and an unlisted DNS lookup appear in the trace.
 2. Runs the unit tests in `tests/` with `unittest`. They include the bundle-sync check and a run of the embedded script with `python3 -c`, exactly as Checks runs it.
@@ -142,13 +222,13 @@ In repositories without `tests/` or `demo-packages/`, it prints skip lines and p
 
 ## Firedrill dashboard (optional)
 
-`dashboard/` is a static web console for triaging CanaryCage JSON reports and writing egress policy. It isn't part of the check: `.chainguard/ci.yaml` never bundles or reads it. It has no build step and no dependencies, and its Content-Security-Policy blocks inline scripts and every network request. Reports never leave the browser.
+`dashboard/` is an optional standalone web console for triaging CanaryCage JSON reports and writing egress policy. You don't need it to run the check: `.chainguard/ci.yaml` never bundles or reads it, and adopters copy only `ci.yaml`. It has no build step and no dependencies, and its Content-Security-Policy blocks inline scripts and every network request. Reports never leave the browser.
 
 ```bash
 python -m http.server 8080 --directory dashboard    # then open http://localhost:8080
 ```
 
-It also works from GitHub Pages (serve the `dashboard/` folder).
+All asset paths are relative, so it also works from a GitHub Pages subpath (serve the `dashboard/` folder).
 
 - **Incident triage:** three example PR reports (`npm-agent-backdoor`, `py-proc-dropper`, and a clean PR), or upload/paste your own `--format json` / `--json-out` report. Filter by rule (CC001 to CC009), severity and text. Click a finding for its syscall evidence and clickable PID lineage tree, then copy its remediation command.
 - **Policy & egress builder:** add or remove allowed hosts (validated like `.canarycage.json`; wildcards are quoted for YAML), toggle `fail_on_warning`, `enable_import_phase` and `scan_lockfiles`, set limits, then copy or download `.canarycage.json` and the matching `network.egress` block.
@@ -171,13 +251,13 @@ All fixtures are local, never published, and target only `198.51.100.42`, an RFC
 
 `demo-packages/build_stealer.py` regenerates the obfuscated script and contains the readable payload source. The Python fixtures use a small in-tree PEP 517 backend so they build without network access.
 
-**Disclosure:** the Best Save pull request for this project adds `npm-canary-stealer` and `py-lazy-import-trap` on purpose to show CanaryCage catching them, then removes them.
+**Disclosure:** the malicious packages in the Best Save pull request were planted intentionally for this demonstration. That PR adds the local, never-published fixtures `npm-agent-backdoor` and `py-proc-dropper` on purpose to show CanaryCage catching them, then removes them. Their payloads are harmless (`echo` commands, a reserved `.invalid` DNS name, and files inside the disposable VM).
 
 ## Best Save PR walkthrough
 
 1. `main` holds `.chainguard/ci.yaml`, the sample app (`package.json`, `requirements.txt`, `app.js`), and `demo-packages/`.
 2. `git checkout -b feat/add-helper-deps`.
-3. Commit 1 adds `"npm-canary-stealer": "file:./demo-packages/npm-canary-stealer"` to `package.json` `dependencies` and `./demo-packages/py-lazy-import-trap` to `requirements.txt`. Push and open the PR. `canarycage` fails with annotations on both lines.
+3. Commit 1 adds `"npm-agent-backdoor": "file:./demo-packages/npm-agent-backdoor"` to `package.json` `dependencies` and `./demo-packages/py-proc-dropper` to `requirements.txt`. Push and open the PR. `canarycage` fails with annotations on both lines: the stolen `~/.npmrc` token, the `.claude/` and `.vscode/` backdoors, the DNS-tunneled token, the `/proc/1/environ` read, the `/tmp` drop-and-exec, and the `.pth` hook.
 4. Commit 2 removes both and adds `"npm-benign-utils": "file:./demo-packages/npm-benign-utils"`. Push to the same PR. `canarycage` passes.
 
 ## Validate the configuration
@@ -212,7 +292,7 @@ python scripts/build_check_yaml.py --check   # exit 1 if it is stale (tests/test
 python scripts/build_dashboard_samples.py    # regenerates dashboard/sample-reports.js
 ```
 
-The bundler writes a deterministic zipapp (fixed timestamps, LF line endings), records a `source-sha256` header, and rejects a script larger than 120,000 bytes. Linux caps a single argument at 128 KiB, and Checks passes the script as one argument. The current scripts are about 101 KB each.
+The bundler writes a deterministic zipapp (fixed timestamps, LF line endings), records a `source-sha256` header, and rejects a script larger than 120,000 bytes. Linux caps a single argument at 128 KiB, and Checks passes the script as one argument. The current scripts are about 106 KB each.
 
 Real detonation needs Linux with `strace`. CanaryCage refuses to execute packages outside a disposable CI VM unless you pass `--allow-local-detonation`. Even then it plants decoys only in a scratch `HOME`.
 

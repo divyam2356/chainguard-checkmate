@@ -32,7 +32,10 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("Content-Security-Policy", html)
         self.assertIn("connect-src 'none'", html)
         scripts = re.findall(r'<script[^>]*src="([^"]+)"', html)
-        self.assertEqual(scripts, ["sample-reports.js", "app.js"])
+        self.assertEqual(scripts, ["./sample-reports.js", "./app.js"])
+        for ref in re.findall(r'(?:href|src)="([^"]+)"', html):
+            # Relative paths keep it working on GitHub Pages subpaths (/<repo>/dashboard/) and localhost.
+            self.assertTrue(ref.startswith(("./", "#", "data:", "https://")), f"non-relative asset path: {ref}")
         self.assertNotRegex(html, r"<script(?![^>]*src=)[^>]*>", "no inline scripts")
         self.assertNotRegex(html, r"\son[a-z]+=", "no inline event handlers")
         external = set(re.findall(r'(?:href|src)="(https?://[^/"]+)', html))
