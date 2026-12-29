@@ -6,6 +6,6 @@
   "main": "app.js",
   "license": "Apache-2.0",
   "dependencies": {
-    "npm-agent-backdoor": "file:./demo-packages/npm-agent-backdoor"
+    "npm-benign-utils": "file:./demo-packages/npm-benign-utils"
   }
 }
