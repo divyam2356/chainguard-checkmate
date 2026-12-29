@@ -4,8 +4,13 @@ Every secret planted here contains a random per-run sentinel such as
 `CCAGE_CANARY_9f4b1c2d3e4f5a6b`. Seeing a sentinel (raw, base64, hex or
 URL-encoded) leave the sandbox proves exfiltration with no false positives.
 
-Safety: existing files are never overwritten. A path that already exists is
-still watched, but its content is left untouched.
+Lifecycle: every run plants fresh sentinels. Decoys left by an earlier run
+(same VM, same home) are replaced atomically, and `remove_decoys()` deletes
+what was planted at teardown.
+
+Safety: a real file is never overwritten. An existing file is replaced only
+if it lives in the dedicated detonation home or already carries a CanaryCage
+marker; otherwise it is still watched, but its content is left untouched.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
 import urllib.parse
 from dataclasses import dataclass, field
@@ -419,6 +425,10 @@ class CanaryContext:
     dir_baselines: dict[str, Baseline] = field(default_factory=dict)
     planted: list[str] = field(default_factory=list)
     skipped_existing: list[str] = field(default_factory=list)
+    refreshed: list[str] = field(default_factory=list)       # stale decoys from an earlier run, overwritten
+    created_files: list[str] = field(default_factory=list)   # empty rc files touched into existence
+    created_dirs: list[str] = field(default_factory=list)
+    dedicated_home: bool = False
     clean_npmrc: str = ""
     clean_pipconf: str = ""
     uid: int | None = None
@@ -456,6 +466,46 @@ class CanaryContext:
             changes.append((path, f"file was created (sha256 {digest})"))
         return changes
 
+    def remove_decoys(self) -> list[str]:
+        """Teardown: delete everything CanaryCage planted, so back-to-back runs never share state.
+
+        The dedicated detonation home is removed entirely (including any
+        `.claude/` or `.vscode/` artifacts a package left there). In other homes
+        only planted decoys, rc files we created that are still empty, and canary
+        dirs we created that are now empty are removed. Real files are untouched.
+        """
+        removed: list[str] = []
+        home = self.det_home
+        if self.dedicated_home and os.path.isdir(home) and _safe_to_wipe(home):
+            shutil.rmtree(home, ignore_errors=True)
+            removed.append(home)
+        in_wiped = lambda p: bool(removed) and p.startswith(home.rstrip("/\\") + "/")  # noqa: E731
+        for p in self.planted:
+            if in_wiped(p) or not os.path.lexists(p):
+                continue
+            if os.path.islink(p) or is_canarycage_file(p):
+                try:
+                    os.remove(p)
+                    removed.append(p)
+                except OSError:
+                    pass
+        for p in self.created_files:
+            try:
+                if not in_wiped(p) and os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) == 0:
+                    os.remove(p)
+                    removed.append(p)
+            except OSError:
+                pass
+        for d in sorted(self.created_dirs, key=len, reverse=True):
+            if in_wiped(d):
+                continue
+            try:
+                os.rmdir(d)  # only succeeds if empty
+                removed.append(d)
+            except OSError:
+                pass
+        return removed
+
     def restore_changes(self, changes: list[tuple[str, str]]) -> None:
         """Undo changes so the next package starts from the same baseline."""
         paths = [p for p, _ in changes]
@@ -475,16 +525,102 @@ def _join(home: str, rel: str) -> str:
     return home.rstrip("/\\") + "/" + rel
 
 
-def _write_new(path: str, content: str, mode: int = 0o600) -> bool:
-    """Create `path` with `content` unless it already exists."""
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+MARKERS: tuple[bytes, ...] = (SENTINEL_PREFIX.encode(), b"# CanaryCage")
+MARKER_SCAN_BYTES = 64 * 1024
+
+
+def _b64_marker_fragments(marker: bytes) -> tuple[bytes, ...]:
+    """Base64 of the sentinel prefix at all three byte alignments.
+
+    SSH keys and Docker `auth` blobs hold the sentinel only in base64, so a raw
+    scan alone would not recognise them as CanaryCage decoys.
+    """
+    frags = []
+    for k in range(3):
+        data = b"\x00" * k + marker
+        enc = base64.b64encode(data)
+        frag = enc[(4 if k else 0):(len(data) // 3) * 4]
+        if len(frag) >= 8:
+            frags.append(frag)
+    return tuple(frags)
+
+
+B64_MARKERS = _b64_marker_fragments(SENTINEL_PREFIX.encode())
+
+
+def is_canarycage_file(path: str) -> bool:
+    """True if `path` is a regular file holding a CanaryCage sentinel or marker (raw or base64)."""
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    except FileExistsError:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(MARKER_SCAN_BYTES)
+    except OSError:
         return False
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(content)
-    return True
+    if any(m in head for m in MARKERS):
+        return True
+    flat = head.replace(b"\r", b"").replace(b"\n", b"")  # PEM bodies wrap base64 at 64 columns
+    return any(m in flat for m in B64_MARKERS)
+
+
+def _make_parent(path: str, owned: bool) -> None:
+    parent = os.path.dirname(path)
+    if owned and os.path.islink(parent):
+        os.unlink(parent)  # a previous package swapped ~/.ssh for a symlink; never write through it
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+
+
+def _write_decoy(path: str, content: str, owned: bool, mode: int = 0o600) -> str:
+    """Plant one decoy file and return "created", "refreshed" or "kept".
+
+    An existing file is replaced only if CanaryCage owns it: it lives in the
+    dedicated detonation home (`owned`) or already carries a CanaryCage marker
+    (a stale decoy from an earlier run). Real files are never touched. The new
+    content goes to a temp file that `os.replace`s the old one, so a read-only
+    decoy or a symlink planted by a previous package is replaced, not followed.
+    """
+    exists = os.path.lexists(path)
+    if exists and not (owned or is_canarycage_file(path)):
+        return "kept"
+    _make_parent(path, owned or exists)
+    tmp = f"{path}.ccage-{secrets.token_hex(4)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            # Read-only target (e.g. 0o400 on Windows, where replace honours the flag) or a dir.
+            if os.path.isdir(path) and not os.path.islink(path):
+                raise
+            os.chmod(path, stat.S_IWUSR | stat.S_IRUSR)
+            os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return "refreshed" if exists else "created"
+
+
+def _safe_to_wipe(path: str) -> bool:
+    """Refuse to recursively delete `/`, `/root`, `/home` or the invoking user's own home."""
+    real = os.path.realpath(path)
+    protected = {os.path.realpath(p) for p in ("/", "/root", "/home", os.path.expanduser("~"))}
+    return real not in protected and real.count(os.sep) >= 2 and not os.path.islink(path)
+
+
+def _reset_dedicated_home(home: str) -> None:
+    """Start a dedicated detonation home from a clean slate (no state from an earlier run)."""
+    if os.path.isdir(home) and _safe_to_wipe(home):
+        shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home, mode=0o700, exist_ok=True)
 
 
 def _touch(path: str) -> None:
@@ -504,30 +640,51 @@ def plant_canaries(
     run_id: str | None = None,
     repo_root: str | None = None,
     site_dirs: list[str] | None = None,
+    dedicated_home: bool = False,
 ) -> CanaryContext:
     """Create decoys in `det_home` (and `extra_homes`) and return the context.
 
     `work_dir` receives the clean npmrc/pip.conf files for the package managers.
     `repo_root` and `site_dirs` (Python site-packages) add read-only watches for
     agent/IDE configs, git hooks, CI workflows and `.pth` startup hooks.
+
+    Every run plants fresh sentinels: decoys left by an earlier run (same home,
+    same VM) are overwritten. `dedicated_home=True` marks `det_home` as
+    CanaryCage's own (the sandbox user's home or a scratch dir), so any file there
+    is ours to replace and the whole home is removed by `remove_decoys()`.
+    Elsewhere, only files carrying a CanaryCage marker are replaced.
     """
     run_id = run_id or secrets.token_hex(4)
     homes = [det_home] + [h for h in (extra_homes or []) if h != det_home]
-    ctx = CanaryContext(run_id=run_id, det_home=det_home, homes=homes)
+    ctx = CanaryContext(run_id=run_id, det_home=det_home, homes=homes, dedicated_home=dedicated_home)
+    if dedicated_home:
+        _reset_dedicated_home(det_home)
+
+    def plant(path: str, content: str, owned: bool) -> bool:
+        try:
+            status = _write_decoy(path, content, owned)
+        except OSError:
+            status = "failed"
+        if status in {"created", "refreshed"}:
+            ctx.planted.append(path)
+            if status == "refreshed":
+                ctx.refreshed.append(path)
+            return True
+        ctx.skipped_existing.append(path)
+        return False
+
     for home in homes:
+        owned = dedicated_home and home == det_home
+        for d in CANARY_DIRS:
+            if not os.path.lexists(_join(home, d)):
+                ctx.created_dirs.append(_join(home, d))
         for rel, kind, desc in UNIVERSAL_CANARIES:
             path = _join(home, rel)
             label = f"file:~/{rel}" if home == det_home else f"file:{path}"
             sentinel = make_sentinel()
             ctx.canary_files[path] = f"{desc} ({'~/' + rel if home == det_home else path})"
-            try:
-                if _write_new(path, _render(kind, sentinel)):
-                    ctx.planted.append(path)
-                    ctx.sentinels[label] = sentinel
-                else:
-                    ctx.skipped_existing.append(path)
-            except OSError:
-                ctx.skipped_existing.append(path)
+            if plant(path, _render(kind, sentinel), owned):
+                ctx.sentinels[label] = sentinel
         for d in CANARY_DIRS:
             ctx.canary_dirs.append(_join(home, d))
         for rel, kind, desc in GATED_CANARIES:
@@ -535,17 +692,13 @@ def plant_canaries(
             label = f"file:~/{rel}" if home == det_home else f"file:{path}"
             sentinel = make_sentinel()
             ctx.gated_files[path] = desc if home == det_home else f"{desc.split(' (')[0]} ({path})"
-            try:
-                if _write_new(path, _render(kind, sentinel)):
-                    ctx.planted.append(path)
-                    ctx.sentinels[label] = sentinel
-                else:
-                    ctx.skipped_existing.append(path)
-            except OSError:
-                ctx.skipped_existing.append(path)
+            if plant(path, _render(kind, sentinel), owned):
+                ctx.sentinels[label] = sentinel
         for rel in HOME_PERSISTENCE_TARGETS:
             path = _join(home, rel)
             try:
+                if not os.path.lexists(path):
+                    ctx.created_files.append(path)
                 _touch(path)
             except OSError:
                 pass

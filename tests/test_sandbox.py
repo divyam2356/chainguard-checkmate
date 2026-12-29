@@ -157,6 +157,19 @@ class BuilderTests(unittest.TestCase):
 class DetonateOrchestrationTests(unittest.TestCase):
     """Run detonate() end to end with strace execution mocked to replay a fixture trace."""
 
+    @unittest.skipIf(not hasattr(os, "getuid"), "POSIX ownership")
+    def test_remove_user_temp_files_only_touches_that_uid(self):
+        with tempfile.TemporaryDirectory() as td:
+            mine = os.path.join(td, "canarycage-drop.sh")
+            keep = os.path.join(td, "keep")
+            os.makedirs(keep)
+            open(mine, "w").close()
+            self.assertEqual(sb.remove_user_temp_files(os.getuid() + 1, dirs=(td,)), 0)
+            self.assertEqual(sb.remove_user_temp_files(os.getuid(), dirs=(td,), skip=(keep,)), 1)
+            self.assertFalse(os.path.exists(mine))
+            self.assertTrue(os.path.isdir(keep))
+        self.assertEqual(sb.remove_user_temp_files(None), 0)
+
     def test_npm_local_package_flow(self):
         from unittest import mock
 

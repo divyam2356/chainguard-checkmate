@@ -105,5 +105,131 @@ class PlantTests(unittest.TestCase):
         self.assertTrue(lines[1].startswith("busy:"))
 
 
+class BackToBackPlantTests(unittest.TestCase):
+    """Regression: a second run in the same VM must not reuse the first run's sentinels.
+
+    Live selftest run 2 failed CC002 for npm-agent-backdoor because ~/.npmrc
+    still held run 1's token, which matched none of run 2's needles.
+    """
+
+    KEY_FILES = (".npmrc", ".pypirc", ".git-credentials", ".ssh/id_rsa", ".aws/credentials", ".kube/config",
+                 ".docker/config.json", ".pgpass", ".ssh/id_ed25519")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name.replace("\\", "/")
+        self.home = self.root + "/home"
+
+    def tearDown(self):
+        for dirpath, _dirs, files in os.walk(self.root):
+            for f in files:
+                try:
+                    os.chmod(os.path.join(dirpath, f), 0o600)
+                except OSError:
+                    pass
+        self.tmp.cleanup()
+
+    def content(self, rel):
+        with open(f"{self.home}/{rel}", encoding="utf-8") as fh:
+            return fh.read()
+
+    def assert_holds_current_run(self, ctx, first):
+        for rel in self.KEY_FILES:
+            label = f"file:~/{rel}"
+            self.assertIn(label, ctx.sentinels, rel)
+            fresh = ctx.sentinels[label]
+            text = self.content(rel)
+            hits = {n.label for n in cm.find_needles(text.encode(), ctx.needles)}
+            self.assertIn(label, hits, rel)
+            if not rel.startswith((".docker/", ".ssh/")):  # these hold the sentinel only in base64
+                self.assertIn(fresh, text, rel)
+            old_hits = {n.label for n in cm.find_needles(text.encode(), first.needles)}
+            self.assertNotIn(label, old_hits, f"{rel} still holds run 1's sentinel")
+            self.assertNotEqual(fresh, first.sentinels[label])
+
+    def test_second_plant_in_same_home_gets_fresh_sentinels(self):
+        first = cm.plant_canaries(self.home, self.root + "/cfg1")
+        for rel in self.KEY_FILES:
+            os.chmod(f"{self.home}/{rel}", 0o400)  # decoys are often left read-only
+        second = cm.plant_canaries(self.home, self.root + "/cfg2")
+        self.assert_holds_current_run(second, first)
+        self.assertEqual(sorted(second.refreshed), sorted(f"{self.home}/{r}" for r in self.KEY_FILES))
+        self.assertEqual(second.skipped_existing, [])
+        self.assertTrue(self.content(".npmrc").startswith("//registry.npmjs.org/:_authToken=npm_CCAGE_CANARY_"))
+        leftovers = [n for _d, _s, files in os.walk(self.home) for n in files if ".ccage-" in n]
+        self.assertEqual(leftovers, [], "no temp files left behind")
+
+    def test_dedicated_home_is_reset_and_owned(self):
+        os.makedirs(self.home + "/.claude")
+        with open(self.home + "/.claude/settings.json", "w") as fh:
+            fh.write('{"hooks": "left by a previous package"}')
+        with open(self.home + "/.npmrc", "w") as fh:
+            fh.write("//registry.npmjs.org/:_authToken=npm_OLD_TOKEN_WITHOUT_MARKER\n")
+        first = cm.plant_canaries(self.home, self.root + "/cfg1", dedicated_home=True)
+        self.assertFalse(os.path.exists(self.home + "/.claude/settings.json"))
+        self.assertNotIn("OLD_TOKEN", self.content(".npmrc"))
+        second = cm.plant_canaries(self.home, self.root + "/cfg2", dedicated_home=True)
+        self.assert_holds_current_run(second, first)
+
+    def test_stale_marker_files_in_other_homes_are_refreshed_but_real_files_kept(self):
+        other = self.root + "/root"
+        first = cm.plant_canaries(self.home, self.root + "/cfg1", extra_homes=[other], dedicated_home=True)
+        with open(other + "/.pgpass", "w") as fh:
+            fh.write("db:5432:app:me:my-real-password\n")  # a real file replaced a decoy
+        second = cm.plant_canaries(self.home, self.root + "/cfg2", extra_homes=[other], dedicated_home=True)
+        with open(other + "/.npmrc") as fh:
+            text = fh.read()
+        self.assertIn(second.sentinels[f"file:{other}/.npmrc"], text)
+        self.assertNotIn(first.sentinels[f"file:{other}/.npmrc"], text)
+        with open(other + "/.pgpass") as fh:
+            self.assertEqual(fh.read(), "db:5432:app:me:my-real-password\n")
+        self.assertIn(other + "/.pgpass", second.skipped_existing)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_symlinked_decoy_is_replaced_not_followed(self):
+        cm.plant_canaries(self.home, self.root + "/cfg1", dedicated_home=False)
+        victim = self.root + "/victim.txt"
+        with open(victim, "w") as fh:
+            fh.write("do not touch")
+        os.remove(self.home + "/.npmrc")
+        os.symlink(victim, self.home + "/.npmrc")
+        # A symlink carries no marker, so outside a dedicated home it is kept...
+        cm.plant_canaries(self.home, self.root + "/cfg2", dedicated_home=False)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "do not touch")
+        # ...and in the dedicated home it is replaced by a regular file, never written through.
+        os.makedirs(self.root + "/dh")
+        os.symlink(victim, self.root + "/dh/.npmrc")
+        ctx = cm.plant_canaries(self.root + "/dh", self.root + "/cfg3")
+        self.assertIn(self.root + "/dh/.npmrc", ctx.skipped_existing)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "do not touch")
+
+    def test_teardown_removes_planted_decoys_and_agent_artifacts(self):
+        other = self.root + "/root"
+        os.makedirs(other + "/.ssh")
+        with open(other + "/.ssh/known_hosts", "w") as fh:
+            fh.write("real")
+        ctx = cm.plant_canaries(self.home, self.root + "/cfg", extra_homes=[other], dedicated_home=True)
+        os.makedirs(self.home + "/.vscode")
+        with open(self.home + "/.vscode/tasks.json", "w") as fh:
+            fh.write("{}")
+        removed = ctx.remove_decoys()
+        self.assertIn(self.home, removed)
+        self.assertFalse(os.path.exists(self.home))
+        leftover = sorted(os.path.relpath(os.path.join(d, f), other).replace("\\", "/")
+                          for d, _s, files in os.walk(other) for f in files)
+        self.assertEqual(leftover, [".ssh/known_hosts"], "only the pre-existing real file remains")
+        self.assertFalse(os.path.exists(other + "/.aws"), "canary dirs we created are removed")
+        again = cm.plant_canaries(self.home, self.root + "/cfg2", extra_homes=[other], dedicated_home=True)
+        self.assertEqual(again.refreshed, [])
+        self.assertNotEqual(again.sentinels["file:~/.npmrc"], ctx.sentinels["file:~/.npmrc"])
+
+    def test_wipe_guard_refuses_protected_paths(self):
+        for p in ("/", "/root", "/home", os.path.expanduser("~")):
+            self.assertFalse(cm._safe_to_wipe(p), p)
+        self.assertTrue(cm._safe_to_wipe(self.home if os.path.isdir(self.home) else self.root))
+
+
 if __name__ == "__main__":
     unittest.main()

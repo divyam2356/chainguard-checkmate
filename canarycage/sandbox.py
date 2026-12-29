@@ -486,7 +486,9 @@ def create_runtime(repo_root: str, cfg: Config, ephemeral: bool, ecosystems: set
     extra = ["/root"] if is_root and ephemeral and det_home != "/root" else []
     ctx = canary_mod.plant_canaries(det_home, os.path.join(run_dir, "cfg"), extra_homes=extra,
                                     watch_system=is_root and ephemeral, run_id=run_id,
-                                    repo_root=repo_root, site_dirs=system_site_dirs())
+                                    repo_root=repo_root, site_dirs=system_site_dirs(), dedicated_home=True)
+    if ctx.refreshed:
+        notes.append(f"refreshed {len(ctx.refreshed)} stale decoy file(s) from an earlier run")
     if uid is not None:
         canary_mod.chown_tree(det_home, uid, gid)
     ctx.uid, ctx.gid, ctx.user = uid, gid, user
@@ -868,10 +870,50 @@ def _detonate_pypi(rt: Runtime, cfg: Config, change: Any, idx: int, scratch: str
     result.phases.append(ph)
 
 
+TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def remove_user_temp_files(uid: int | None, dirs=TEMP_DIRS, skip: tuple[str, ...] = ()) -> int:
+    """Delete top-level temp entries owned by the detonation user (dropped payloads, scratch)."""
+    if uid is None or not hasattr(os, "getuid"):
+        return 0
+    removed = 0
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if any(p == s or p.startswith(s.rstrip("/") + "/") for s in skip):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_uid != uid:
+                continue
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def cleanup(rt: Runtime, keep: bool = False) -> None:
+    """Teardown so a later run in the same VM starts from a clean slate."""
     kill_leftovers(rt.run_id, rt.uid if rt.run_as else None)
+    changes = rt.canary.integrity_changes()
+    if changes:
+        rt.canary.restore_changes(changes)
     if not keep:
         shutil.rmtree(os.path.join(rt.run_dir, "pkgs"), ignore_errors=True)
+        rt.canary.remove_decoys()
+        remove_user_temp_files(rt.uid if rt.run_as else None, skip=(rt.run_dir,))
 
 
 __all__ = ["Runtime", "create_runtime", "detonate", "cleanup", "build_strace_cmd", "build_env"]
