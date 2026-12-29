@@ -48,10 +48,13 @@ def _skip_annotation(s: str, i: int) -> int:
     """`s[i]` is '<'; return the index after the matching '>'.
 
     Socket annotations contain '->' inside brackets, e.g. `<TCP:[a:1->b:2]>`,
-    so a '>' only closes the annotation outside square brackets.
+    so a '>' only closes the annotation outside square brackets. Device files
+    nest a second annotation, e.g. `</dev/null<char 1:3>>`; strace escapes
+    literal '<' and '>' in paths, so any unescaped '<' opens a nested level.
     """
     n = len(s)
     depth = 0
+    angle = 0
     j = i + 1
     while j < n:
         c = s[j]
@@ -62,8 +65,12 @@ def _skip_annotation(s: str, i: int) -> int:
             depth += 1
         elif c == "]":
             depth -= 1
+        elif depth <= 0 and c == "<":
+            angle += 1
         elif c == ">" and depth <= 0:
-            return j + 1
+            if angle == 0:
+                return j + 1
+            angle -= 1
         j += 1
     return n
 
@@ -217,10 +224,20 @@ def parse_fd(tok: str) -> tuple[str | None, str | None]:
     return m.group(1), m.group(2)
 
 
+_DEVICE_SUFFIX_RE = re.compile(r"<(char|block) \d+:\d+>$")
+
+
+def device_kind(text: str | None) -> str | None:
+    """`char` / `block` if an fd annotation names a device (`/dev/null<char 1:3>`)."""
+    m = _DEVICE_SUFFIX_RE.search(text or "")
+    return m.group(1) if m else None
+
+
 def unescape_annotation(text: str | None) -> str | None:
-    """Annotations use the same backslash escapes as strings."""
+    """Decode an fd annotation to a plain path (escapes resolved, `<char X:Y>` suffix removed)."""
     if text is None:
         return None
+    text = _DEVICE_SUFFIX_RE.sub("", text)
     if "\\" not in text:
         return text
     res = decode_c_string('"' + text.replace('"', '\\"') + '"')

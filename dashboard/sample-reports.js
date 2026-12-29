@@ -62,7 +62,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 2,
               "stdout_tail": "added 1 package in 4s",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -82,7 +83,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],
@@ -461,7 +463,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "added 1 package in 1s",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -481,7 +484,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],
@@ -554,7 +558,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 1,
               "stdout_tail": "Successfully installed py-proc-dropper-1.0.0",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -575,7 +580,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 2,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],
@@ -747,7 +753,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "Successfully installed six-1.16.0",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -768,7 +775,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 1,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],
@@ -843,7 +851,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "added 1 package in 1s",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -863,7 +872,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],
@@ -903,7 +913,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 0,
               "stdout_tail": "Successfully installed six-1.16.0",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             },
             {
               "phase": "import",
@@ -924,7 +935,8 @@ window.CANARYCAGE_SAMPLE_REPORTS = [
               "skipped": "",
               "untrusted_processes": 1,
               "stdout_tail": "",
-              "stderr_tail": ""
+              "stderr_tail": "",
+              "network": []
             }
           ],
           "notes": [],

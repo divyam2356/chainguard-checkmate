@@ -39,6 +39,7 @@ class PhaseRun:
     untrusted_processes: int = 0     # processes running package code (lifecycle scripts, build hooks, imports)
     stdout_tail: str = ""
     stderr_tail: str = ""
+    network: list[str] = field(default_factory=list)  # decoded connects / DNS queries, for diagnostics
 
 
 @dataclass

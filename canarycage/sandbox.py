@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from . import canary as canary_mod
 from .config import KNOWN_BUILD_HOSTS, REGISTRY_HOSTS, Config
+from .netdecode import extract_network
 from .reporter import PackageResult, PhaseRun
 from .rules import NetPolicy, PhaseInput, evaluate_phase, written_paths
 from .strace_parser import parse_trace_file
@@ -663,6 +664,7 @@ def _run_phase(rt: Runtime, cfg: Config, change: Any, phase: str, idx: int, scra
     ph.untrusted_processes = sum(1 for n in parsed.tree.nodes.values()
                                  if n.in_untrusted_code and n.pid != parsed.tree.root_pid)
     ph.trace_lines = parsed.line_count
+    ph.network = network_summary(parsed)
     if parsed.incomplete and not timed_out:
         ph.notes.append("trace log ended mid-line (possible tampering or crash)")
     if phase == "import" and netns:
@@ -714,6 +716,22 @@ def system_site_dirs() -> list[str]:
         if d and os.path.isdir(d) and d not in dirs:
             dirs.append(d)
     return dirs
+
+
+def network_summary(parsed, limit: int = 20) -> list[str]:
+    """One line per decoded connect/sendto and DNS query, for selftest diagnostics."""
+    facts = extract_network(parsed.events)
+    lines = []
+    for c in facts.connections:
+        names = ",".join(sorted(facts.names_for(c.ip, c.port))) or "-"
+        lines.append(f"{c.kind} pid={c.ev.tgid} untrusted={c.ev.tainted} {c.proto} {c.ip}:{c.port} "
+                     f"names={names} result={c.ev.errno or 'ok'}")
+    for q in facts.dns_queries:
+        server = f"{q.server[0]}:{q.server[1]}" if q.server else "?"
+        lines.append(f"dns-query pid={q.ev.tgid} untrusted={q.ev.tainted} {q.name[:120]} type={q.qtype} via {server}")
+    dns_payloads = sum(1 for p in facts.payloads if p.dns)
+    lines.append(f"{len(facts.payloads)} socket payloads, {dns_payloads} decoded as DNS")
+    return [_tail(line.encode(), 1, 240) for line in lines[:limit]]
 
 
 def _tail(data: bytes, lines: int = 12, width: int = 240) -> str:

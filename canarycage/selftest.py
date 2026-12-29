@@ -190,8 +190,10 @@ def run_fixtures(repo: str, cfg: Config, out: TextIO) -> int:
             for ph in res.phases:
                 out.write(f"    {ph.phase}: exit={ph.exit_code} timeout={ph.timed_out} procs={ph.process_count} "
                           f"untrusted_procs={ph.untrusted_processes} {ph.skipped} {' | '.join(ph.notes)}\n")
-                if not ok and not ph.skipped and (ph.untrusted_processes == 0 or ph.process_count <= 1):
+                if not ok and not ph.skipped:
                     write_output_tails(out, ph)
+                    for line in ph.network:
+                        out.write(f"      net | {line}\n")
             for e in res.scanner_errors:
                 out.write(f"    scanner error: {e}\n")
             for n in res.notes:

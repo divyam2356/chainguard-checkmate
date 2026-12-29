@@ -277,6 +277,109 @@ class DropAndExecTests(unittest.TestCase):
         self.assertEqual(got, [("chmod", "/tmp/a", "0755"), ("chmod", "/w/rel/b", "0644"), ("chmod", "/tmp/c", "0711")])
 
 
+class LiveVmRegressionTests(unittest.TestCase):
+    """Formats seen on the live Chainguard microVM (Linux 6.18, glibc 2.44, aarch64, strace 7.4)."""
+
+    THREAD = ("clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|"
+              "CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0xffff8f7ff270, parent_tid=0xffff8f7ff270, "
+              "exit_signal=0, stack=0xffff8effe000, stack_size=0x7ffe00, tls=0xffff8f7ff8e0}")
+
+    def mmsg(self, fd_tok, qname):
+        entries = ", ".join(
+            f'{{msg_hdr={{msg_name=NULL, msg_namelen=0, msg_iov=[{{iov_base="{tr.esc(tr.dns_query(qname) if t == 1 else self.aaaa(qname))}", '
+            f"iov_len=80}}], msg_iovlen=1, msg_controllen=0, msg_flags=0}}, msg_len=80}}" for t in (1, 28))
+        return f"sendmmsg({fd_tok}, [{entries}], 2, MSG_NOSIGNAL) = 2"
+
+    @staticmethod
+    def aaaa(qname):
+        q = tr.dns_query(qname)
+        return q[:-4] + b"\x00\x1c\x00\x01"
+
+    def token_qname(self):
+        h = ("npm_" + NPM_TOKEN_SENTINEL).encode().hex()
+        return f"{h[:40]}.{h[40:]}.exfil.invalid"
+
+    def worker_thread_lines(self, send_fd_tok):
+        return tr.NPM_ROOT + tr.lifecycle() + [
+            f"300  {self.THREAD} <unfinished ...>",
+            "301  socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 3<UDP:[247]>",  # before clone3 returns
+            "300  <... clone3 resumed> => {parent_tid=[301]}, 88) = 301",
+            f"300  {self.THREAD} => {{parent_tid=[302]}}, 88) = 302",
+            '301  connect(3<UDP:[247]>, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.2.3")}, 16) = 0',
+            f"302  {self.mmsg(send_fd_tok, self.token_qname())}",  # sibling thread, msg_name=NULL
+        ]
+
+    def test_clone3_worker_threads_inherit_process_and_taint(self):
+        res = parse_trace(self.worker_thread_lines("3<UDP:[247]>"), "install", SCRATCH)
+        for tid in (301, 302):
+            ev = next(e for e in res.events if e.pid == tid)
+            self.assertEqual(ev.tgid, 300)
+            self.assertTrue(ev.tainted)
+        self.assertNotIn(301, res.tree.nodes)
+        self.assertEqual(res.tree.get_lineage_str(302), "npm (100) -> sh -c (200) -> node install.js (300)")
+
+    def test_connected_udp_sendmmsg_triggers_cc002_and_cc003(self):
+        for fd_tok in ("3<UDP:[247]>", "3"):  # inode-only annotation, and no annotation at all
+            f = run(self.worker_thread_lines(fd_tok), ctx=token_ctx())
+            cc2, cc3 = by_rule(f, "CC002_CANARY_EXFILTRATION"), by_rule(f, "CC003_UNAUTHORIZED_EGRESS")
+            self.assertEqual(len(cc2), 1, fd_tok)
+            self.assertIn("covert DNS tunneling", cc2[0].detail)
+            self.assertEqual([x.key for x in cc3], [f"dns:{self.token_qname()}"], fd_tok)
+            self.assertEqual(cc3[0].severity, CRITICAL)
+            self.assertEqual(cc3[0].pid, 300)
+            self.assertEqual(cc3[0].lineage[-1]["label"], "node install.js")
+
+    def test_both_mmsghdr_entries_and_resolver_peer_are_decoded(self):
+        from canarycage.netdecode import extract_network
+
+        facts = extract_network(parse_trace(self.worker_thread_lines("3<UDP:[247]>"), "install", SCRATCH).events)
+        self.assertEqual([(q.qtype, q.server) for q in facts.dns_queries], [(1, ("10.0.2.3", 53)), (28, ("10.0.2.3", 53))])
+        self.assertEqual(facts.connections[0].ip, "10.0.2.3")
+
+    def test_c_ares_send_on_connected_socket(self):
+        lines = tr.NPM_ROOT + tr.lifecycle() + [
+            "300  socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 21<UDP:[991]>",
+            '300  connect(21<UDP:[991]>, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.2.3")}, 16) = 0',
+            f'300  sendto(21<UDP:[991]>, "{tr.esc(tr.dns_query(self.token_qname()))}", 98, MSG_NOSIGNAL, NULL, 0) = 98',
+        ]
+        f = run(lines, ctx=token_ctx())
+        self.assertTrue(by_rule(f, "CC002_CANARY_EXFILTRATION"))
+        self.assertTrue(by_rule(f, "CC003_UNAUTHORIZED_EGRESS"))
+
+    def test_resolver_connect_itself_is_not_egress(self):
+        lines = tr.NPM_ROOT + tr.lifecycle() + [
+            '300  connect(3<UDP:[247]>, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.2.3")}, 16) = 0',
+            f"300  {self.mmsg('3<UDP:[247]>', 'registry.npmjs.org')}",
+        ]
+        self.assertEqual(run(lines, ctx=token_ctx()), [])
+
+    def test_dev_null_char_annotation_is_never_persistence(self):
+        dev = [("/dev/null", "1:3"), ("/dev/zero", "1:5"), ("/dev/urandom", "1:9"), ("/dev/tty", "5:0"),
+               ("/dev/pts/0", "136:0")]
+        lines = tr.NPM_ROOT + tr.lifecycle() + [
+            f'300  openat(AT_FDCWD<{SCRATCH}/node_modules/pkg>, "{p}", O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0666) = {20 + i}<{p}<char {mm}>>'
+            for i, (p, mm) in enumerate(dev)] + [
+            '300  write(20</dev/null<char 1:3>>, "x", 1) = 1',
+            '300  openat(AT_FDCWD, "/dev/null", O_RDWR) = 30</dev/null<char 1:3>>',
+        ]
+        res = parse_trace(lines, "install", SCRATCH)
+        paths = [e.path for e in res.events if e.name == "openat"]
+        self.assertEqual(paths, [p for p, _ in dev] + ["/dev/null"])
+        self.assertEqual(run(lines), [])
+
+    def test_device_annotation_does_not_break_argument_splitting_or_hide_real_devices(self):
+        from canarycage.strace_parser import split_args, unescape_annotation
+
+        self.assertEqual(split_args('3</dev/null<char 1:3>>, {st_mode=S_IFCHR|0666}'),
+                         ["3</dev/null<char 1:3>>", "{st_mode=S_IFCHR|0666}"])
+        self.assertEqual(unescape_annotation("/dev/sda<block 8:0>"), "/dev/sda")
+        lines = tr.NPM_ROOT + tr.lifecycle() + [
+            '300  openat(AT_FDCWD, "/dev/mem", O_RDWR) = -1 EACCES (Permission denied)',
+            '300  openat(AT_FDCWD, "/dev/sda", O_WRONLY) = 9</dev/sda<block 8:0>>',
+        ]
+        self.assertEqual(sorted(x.key for x in by_rule(run(lines), "CC005_FS_PERSISTENCE")), ["/dev/mem", "/dev/sda"])
+
+
 class StructuredOutputTests(unittest.TestCase):
     def test_lineage_and_remediation_command(self):
         lines = tr.NPM_ROOT + tr.lifecycle() + [f'300  openat(AT_FDCWD, "{HOME}/.npmrc", O_RDONLY) = 7']
