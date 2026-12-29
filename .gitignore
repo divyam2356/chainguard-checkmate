@@ -15,3 +15,7 @@ dist/
 
 # Local chainctl binary (the Windows install downloads it into the working directory)
 chainctl.exe
+
+# Demo video tooling, recordings, voiceovers and renders (never committed)
+demo-assets/
+audiofordemo/
