@@ -1,0 +1,11 @@
+[build-system]
+requires = []
+build-backend = "cc_backend"
+backend-path = ["_build"]
+
+[project]
+name = "py-proc-dropper"
+version = "1.0.0"
+description = "SAFE CanaryCage test fixture: clean install, but importing it reads /proc/1/environ, drops and runs a harmless script from /tmp, and adds a .pth startup hook. Never publish."
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }

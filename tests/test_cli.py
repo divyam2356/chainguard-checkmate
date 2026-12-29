@@ -51,6 +51,20 @@ class BundledCliTests(FreshRepoCase):
         self.assertIn("changes .canarycage.json", proc.stdout)
         self.assertIn("'ms' is in ignore_packages", proc.stdout)
 
+    def test_format_json_and_json_out(self):
+        proc = self.run_pyz("--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["schema"], report["result"], report["packages"]), ("canarycage-report/v1", "PASSED", []))
+        self.assertIn("No new or upgraded", proc.stderr)
+        self.add_dependency()
+        out = os.path.join(self.tmp.name, "nested", "report.json")
+        proc = self.run_pyz("--dry-run", "--json-out", out)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        with open(out, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertTrue(any("npm:ms ^2.1.3 at package.json:4" in s for s in data["skipped"]))
+
     def test_non_linux_or_local_run_does_not_detonate(self):
         self.add_dependency()
         proc = self.run_check()

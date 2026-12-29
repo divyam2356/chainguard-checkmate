@@ -102,6 +102,32 @@ class PayloadTests(unittest.TestCase):
 
 
 class ExtractTests(unittest.TestCase):
+    def test_glibc_244_sendmmsg_a_and_aaaa_to_resolver(self):
+        """Live VM: glibc 2.44 on aarch64 sends A+AAAA in one sendmmsg on a connected UDP socket."""
+        qa, q6 = strace_escape(dns_query("c2.evil.example", 1)), strace_escape(dns_query("c2.evil.example", 28))
+        ans = strace_escape(dns_answer("c2.evil.example", b"\xc6\x33\x64\x2a"))
+        sock = "3<UDP:[10.0.2.15:43120->10.0.2.3:53]>"
+        lines = [
+            '7  socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 3<UDP:[551]>',
+            '7  connect(3<UDP:[551]>, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.2.3")}, 16) = 0',
+            f'7  sendmmsg({sock}, [{{msg_hdr={{msg_name=NULL, msg_namelen=0, msg_iov=[{{iov_base="{qa}", iov_len=33}}], '
+            f'msg_iovlen=1, msg_controllen=0, msg_flags=0}}, msg_len=33}}, {{msg_hdr={{msg_name=NULL, msg_namelen=0, '
+            f'msg_iov=[{{iov_base="{q6}", iov_len=33}}], msg_iovlen=1, msg_controllen=0, msg_flags=0}}, msg_len=33}}], '
+            '2, MSG_NOSIGNAL) = 2',
+            f'7  recvfrom({sock}, "{ans}", 2048, 0, {{sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("10.0.2.3")}}, [28 => 16]) = 49',
+            '7  connect(4<TCP:[219]>, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("198.51.100.42")}, 16) = -1 EINPROGRESS (Operation now in progress)',
+        ]
+        facts = extract_network(parse_trace(lines, "import", "/").events)
+        self.assertEqual([(q.name, q.qtype, q.server) for q in facts.dns_queries],
+                         [("c2.evil.example", 1, ("10.0.2.3", 53)), ("c2.evil.example", 28, ("10.0.2.3", 53))])
+        self.assertEqual(facts.names_for("198.51.100.42"), {"c2.evil.example"})
+        tcp = [c for c in facts.connections if c.port == 443]
+        self.assertEqual((tcp[0].ip, tcp[0].ev.ret, tcp[0].ev.errno), ("198.51.100.42", -1, "EINPROGRESS"))
+
+    def test_sendmmsg_is_traced(self):
+        from canarycage.sandbox import STRACE_SYSCALLS
+        self.assertIn("sendmmsg", STRACE_SYSCALLS)
+
     def test_dns_map_and_unix_ignored(self):
         q = strace_escape(dns_query("evil.example"))
         a = strace_escape(dns_answer("evil.example", b"\xcb\x00\x71\x05"))

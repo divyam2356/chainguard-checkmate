@@ -7,6 +7,7 @@ printed at the very end.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import tempfile
@@ -35,6 +36,10 @@ class PhaseRun:
     trace_lines: int = 0
     notes: list[str] = field(default_factory=list)
     skipped: str = ""
+    untrusted_processes: int = 0     # processes running package code (lifecycle scripts, build hooks, imports)
+    stdout_tail: str = ""
+    stderr_tail: str = ""
+    network: list[str] = field(default_factory=list)  # decoded connects / DNS queries, for diagnostics
 
 
 @dataclass
@@ -43,11 +48,14 @@ class PackageResult:
     findings: list[Finding] = field(default_factory=list)
     phases: list[PhaseRun] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    scanner_errors: list[str] = field(default_factory=list)   # detonation could not be trusted (exit 2)
 
     @property
     def verdict(self) -> str:
         if any(f.severity == CRITICAL for f in self.findings):
             return "FAILED"
+        if self.scanner_errors:
+            return "ERROR"
         if self.findings:
             return "WARN"
         return "PASSED"
@@ -64,6 +72,8 @@ class Report:
     fail_on_warning: bool = False
     duration_sec: float = 0.0
     environment: dict[str, Any] = field(default_factory=dict)
+    generated_at: str = field(default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
+                              .replace(microsecond=0).isoformat().replace("+00:00", "Z"))
 
     @property
     def findings(self) -> list[Finding]:
@@ -167,7 +177,7 @@ def render_text(report: Report, json_path: str | None = None) -> str:
     out.append(THIN_LINE)
     passed = sum(1 for r in report.results if r.verdict == "PASSED")
     warned = sum(1 for r in report.results if r.verdict == "WARN")
-    failed = sum(1 for r in report.results if r.verdict == "FAILED")
+    failed = sum(1 for r in report.results if r.verdict in {"FAILED", "ERROR"})
     out.append(f"Summary: {passed} package{'s' if passed != 1 else ''} PASSED, {warned} WARN, {failed} FAILED "
                f"({report.criticals} critical, {report.warning_count} warnings) in {report.duration_sec:.1f}s")
     if json_path:
@@ -220,7 +230,7 @@ def _code(text: str) -> str:
 
 
 def render_markdown(report: Report) -> str:
-    icon = {"FAILED": "❌", "WARN": "⚠️", "PASSED": "✅"}
+    icon = {"FAILED": "❌", "ERROR": "⛔", "WARN": "⚠️", "PASSED": "✅"}
     out = [f"### CanaryCage: {report.result_word}", ""]
     out.append(f"Detonated {len(report.results)} new or upgraded dependencies under `strace` "
                f"(base: `{_code(report.base_desc)}`). {report.criticals} critical, {report.warning_count} warnings.")
@@ -261,14 +271,25 @@ def default_json_path() -> str:
     return os.path.join(tempfile.gettempdir(), "canarycage-report.json")
 
 
+JSON_SCHEMA = "canarycage-report/v1"
+
+
 def to_json(report: Report) -> dict[str, Any]:
+    """Structured report: per package, its file:line, phases, and findings with lineage and syscalls."""
+    from . import __version__
+
     def change_dict(c: Any) -> dict[str, Any]:
         keys = ("ecosystem", "name", "specifier", "old_specifier", "manifest_path", "line_number", "is_local",
                 "resolved_install_target", "section", "transitive", "kind")
-        return {k: getattr(c, k, None) for k in keys}
+        d = {k: getattr(c, k, None) for k in keys}
+        d["location"] = f"{d['manifest_path']}:{d['line_number']}" if d.get("manifest_path") else ""
+        return d
 
     return {
+        "schema": JSON_SCHEMA,
         "tool": "canarycage",
+        "version": __version__,
+        "generated_at": report.generated_at,
         "result": report.result_word,
         "exit_code": report.exit_code(),
         "base": report.base_desc,
@@ -280,8 +301,9 @@ def to_json(report: Report) -> dict[str, Any]:
             {
                 "change": change_dict(r.change),
                 "verdict": r.verdict,
-                "phases": [ph.__dict__ for ph in r.phases],
+                "phases": [dict(ph.__dict__) for ph in r.phases],
                 "notes": r.notes,
+                "scanner_errors": r.scanner_errors,
                 "findings": [f.to_dict() for f in r.findings],
             }
             for r in report.results
@@ -295,6 +317,8 @@ def to_json(report: Report) -> dict[str, Any]:
 
 def write_json(report: Report, path: str) -> str | None:
     try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(to_json(report), fh, indent=2, default=str)
         return path
@@ -302,13 +326,21 @@ def write_json(report: Report, path: str) -> str | None:
         return None
 
 
-def emit(report: Report, stream: TextIO, json_path: str | None = None) -> int:
-    """Print the full report, summary block and annotations; return the exit code."""
+def emit(report: Report, stream: TextIO, json_path: str | None = None, fmt: str = "text") -> int:
+    """Print the report and return the exit code.
+
+    `text` prints the log report, Markdown summary and PR annotations. `json`
+    prints only the JSON document, for tools and the dashboard.
+    """
+    written = write_json(report, json_path) if json_path else None
+    if fmt == "json":
+        stream.write(json.dumps(to_json(report), indent=2, default=str) + "\n")
+        stream.flush()
+        return report.exit_code()
     for n in report.notices:
         stream.write(f"::notice title=CanaryCage::{escape_data(n)}\n")
     for w in report.warnings:
         stream.write(f"::warning title=CanaryCage::{escape_data(w)}\n")
-    written = write_json(report, json_path) if json_path else None
     stream.write(render_text(report, written) + "\n")
     stream.write("::sandbox-summary::\n")
     stream.write(_safe_line(render_markdown(report)) + "\n")

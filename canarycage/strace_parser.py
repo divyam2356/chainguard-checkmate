@@ -48,10 +48,13 @@ def _skip_annotation(s: str, i: int) -> int:
     """`s[i]` is '<'; return the index after the matching '>'.
 
     Socket annotations contain '->' inside brackets, e.g. `<TCP:[a:1->b:2]>`,
-    so a '>' only closes the annotation outside square brackets.
+    so a '>' only closes the annotation outside square brackets. Device files
+    nest a second annotation, e.g. `</dev/null<char 1:3>>`; strace escapes
+    literal '<' and '>' in paths, so any unescaped '<' opens a nested level.
     """
     n = len(s)
     depth = 0
+    angle = 0
     j = i + 1
     while j < n:
         c = s[j]
@@ -62,8 +65,12 @@ def _skip_annotation(s: str, i: int) -> int:
             depth += 1
         elif c == "]":
             depth -= 1
+        elif depth <= 0 and c == "<":
+            angle += 1
         elif c == ">" and depth <= 0:
-            return j + 1
+            if angle == 0:
+                return j + 1
+            angle -= 1
         j += 1
     return n
 
@@ -217,10 +224,20 @@ def parse_fd(tok: str) -> tuple[str | None, str | None]:
     return m.group(1), m.group(2)
 
 
+_DEVICE_SUFFIX_RE = re.compile(r"<(char|block) \d+:\d+>$")
+
+
+def device_kind(text: str | None) -> str | None:
+    """`char` / `block` if an fd annotation names a device (`/dev/null<char 1:3>`)."""
+    m = _DEVICE_SUFFIX_RE.search(text or "")
+    return m.group(1) if m else None
+
+
 def unescape_annotation(text: str | None) -> str | None:
-    """Annotations use the same backslash escapes as strings."""
+    """Decode an fd annotation to a plain path (escapes resolved, `<char X:Y>` suffix removed)."""
     if text is None:
         return None
+    text = _DEVICE_SUFFIX_RE.sub("", text)
     if "\\" not in text:
         return text
     res = decode_c_string('"' + text.replace('"', '\\"') + '"')
@@ -275,7 +292,17 @@ _SOCKET_ANN_PREFIXES = ("TCP", "UDP", "socket:", "UNIX", "PING", "RAW", "NETLINK
 CLONE_CALLS = frozenset({"clone", "clone3", "fork", "vfork"})
 EXEC_CALLS = frozenset({"execve", "execveat"})
 OPEN_CALLS = frozenset({"open", "openat", "openat2", "creat"})
+CHMOD_CALLS = frozenset({"chmod", "fchmod", "fchmodat", "fchmodat2"})
 WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")
+
+
+def mode_bits(flags: str) -> int | None:
+    """Numeric mode from a chmod argument such as `0755` (strace prints octal)."""
+    tok = flags.strip().split("|")[0].strip()
+    try:
+        return int(tok, 8) if tok.startswith("0") else int(tok, 0)
+    except ValueError:
+        return None
 
 
 def _io_on_socket(body: str) -> bool:
@@ -578,7 +605,45 @@ class ProcessTree:
                 ev.path2 = self._resolve(src, None, node.cwd)
                 ev.path = self._resolve(dst, None, node.cwd)
                 ev.access = "rename"
+        elif name in CHMOD_CALLS:
+            self._apply_chmod(ev, node)
+        elif name == "memfd_create" and args:
+            label = decode_str(args[0]) or ""
+            ann = unescape_annotation(ev.ret_annotation) if ev.ok else None
+            ev.path = ann if ann and ann.startswith("/memfd:") else f"/memfd:{label}"
+            ev.access = "memfd"
         ev.tainted = node.in_untrusted_code
+
+    def _apply_chmod(self, ev: SyscallEvent, node: ProcessNode) -> None:
+        args = ev.args
+        if ev.name == "fchmod" and len(args) >= 2:
+            _, ann = parse_fd(args[0])
+            ann = unescape_annotation(ann)
+            if not ann or not ann.startswith("/"):
+                return
+            ev.path, mode_tok = posixpath.normpath(ann), args[1]
+        elif ev.name == "chmod" and len(args) >= 2:
+            p = decode_str(args[0])
+            if p is None:
+                return
+            ev.path, mode_tok = self._resolve(p, None, node.cwd), args[1]
+        elif ev.name in {"fchmodat", "fchmodat2"} and len(args) >= 3:
+            p = decode_str(args[1])
+            if p is None:
+                return
+            if p == "" and "AT_EMPTY_PATH" in "".join(args[3:]):
+                _, ann = parse_fd(args[0])
+                ann = unescape_annotation(ann)
+                if not ann or not ann.startswith("/"):
+                    return
+                ev.path = posixpath.normpath(ann)
+            else:
+                ev.path = self._resolve(p, args[0], node.cwd)
+            mode_tok = args[2]
+        else:
+            return
+        ev.access = "chmod"
+        ev.flags = mode_tok.strip()
 
     def _apply_open(self, ev: SyscallEvent, node: ProcessNode) -> None:
         args = ev.args
@@ -617,7 +682,13 @@ class ProcessTree:
         filename = decode_str(path_tok) or ""
         argv = parse_string_array(argv_tok)
         ev.argv = argv
-        ev.path = self._resolve(filename, dirfd, node.cwd) if filename else None
+        if ev.name == "execveat" and filename == "" and dirfd is not None:
+            # execveat(fd, "", ..., AT_EMPTY_PATH): fileless execution of an open fd (memfd, deleted file).
+            _, ann = parse_fd(dirfd)
+            ann = unescape_annotation(ann)
+            ev.path = ann if ann else f"/proc/self/fd/{parse_fd(dirfd)[0]}"
+        else:
+            ev.path = self._resolve(filename, dirfd, node.cwd) if filename else None
         ev.access = "exec"
         comm = _basename(filename) or (_basename(argv[0]) if argv else "?")
         if comm == "busybox" and argv:

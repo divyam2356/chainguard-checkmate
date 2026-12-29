@@ -68,6 +68,7 @@ class SocketInfo:
     proto: str
     local: tuple[str, int] | None = None
     remote: tuple[str, int] | None = None
+    inode: str | None = None   # `UDP:[247]`: -yy shows only the inode when sock_diag lookups fail
 
     @property
     def is_inet(self) -> bool:
@@ -100,12 +101,15 @@ def parse_socket_annotation(ann: str | None) -> SocketInfo | None:
     if proto not in {"socket"} and not proto.startswith(("TCP", "UDP", "UNIX", "NETLINK", "PING", "RAW", "SCTP", "UDPLITE")):
         return None
     local = remote = None
+    inode = None
     if "->" in inner:
         left, right = inner.split("->", 1)
         local, remote = _parse_endpoint(left), _parse_endpoint(right)
+    elif inner.isdigit():
+        inode = inner
     elif inner:
         local = _parse_endpoint(inner)
-    return SocketInfo(proto, local, remote)
+    return SocketInfo(proto, local, remote, inode)
 
 
 def fd_socket(ev: SyscallEvent) -> SocketInfo | None:
@@ -113,6 +117,45 @@ def fd_socket(ev: SyscallEvent) -> SocketInfo | None:
         return None
     _, ann = parse_fd(ev.args[0])
     return parse_socket_annotation(ann)
+
+
+class SocketTable:
+    """Remote endpoints of connected sockets, so sends without a destination still resolve.
+
+    glibc's resolver `connect()`s its UDP socket to the nameserver and then calls
+    `sendmmsg()` with `msg_name=NULL`. When strace cannot query sock_diag, -yy
+    prints only `3<UDP:[247]>`, so the peer must come from the earlier connect.
+    Lookups go by socket inode first (shared by threads, forks and dup'd fds),
+    then by (thread group, fd) for traces without annotations.
+    """
+
+    def __init__(self) -> None:
+        self.by_inode: dict[str, tuple[str, tuple[str, int]]] = {}
+        self.by_fd: dict[tuple[int, str], tuple[str | None, str, tuple[str, int]]] = {}
+
+    def opened(self, ev: SyscallEvent) -> None:
+        """socket() returned a new fd: forget whatever that fd number was connected to."""
+        if ev.ret is not None and ev.ret >= 0:
+            self.by_fd.pop((ev.tgid, str(ev.ret)), None)
+
+    def connected(self, ev: SyscallEvent, sock: SocketInfo | None, proto: str, peer: tuple[str, int]) -> None:
+        if ev.errno not in (None, "EINPROGRESS"):
+            return
+        fd, _ = parse_fd(ev.args[0]) if ev.args else (None, None)
+        inode = sock.inode if sock else None
+        if inode:
+            self.by_inode[inode] = (proto, peer)
+        if fd is not None:
+            self.by_fd[(ev.tgid, fd)] = (inode, proto, peer)
+
+    def lookup(self, ev: SyscallEvent, sock: SocketInfo | None) -> tuple[str, tuple[str, int]] | None:
+        if sock is not None and sock.inode and sock.inode in self.by_inode:
+            return self.by_inode[sock.inode]
+        fd, _ = parse_fd(ev.args[0]) if ev.args else (None, None)
+        hit = self.by_fd.get((ev.tgid, fd)) if fd is not None else None
+        if hit and (hit[0] is None or sock is None or sock.inode in (None, hit[0])):
+            return hit[1], hit[2]
+        return None
 
 
 _DOC_NETS = [ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
@@ -317,6 +360,7 @@ class Payload:
     remote: tuple[str, int] | None
     proto: str
     direction: str  # out | in
+    dns: bool = False  # decoded as a DNS message
 
 
 @dataclass
@@ -358,10 +402,10 @@ def _iov_payloads(text: str) -> list[bytes]:
     return msgs
 
 
-def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: str, direction: str) -> None:
+def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: str, direction: str) -> bool:
     msg = parse_dns_message(data, tcp=proto.startswith("TCP"))
     if msg is None:
-        return
+        return False
     if not msg.is_response and direction == "out":
         for name, qtype in msg.questions:
             facts.dns_queries.append(DnsQuery(ev, name.lower(), qtype, remote))
@@ -376,29 +420,36 @@ def _record_dns(facts: NetFacts, ev: SyscallEvent, data: bytes, remote, proto: s
                 for n in qnames | {owner.lower()}:
                     facts.ip_names.setdefault(value, set()).add(n)
                     facts.name_ips.setdefault(n, set()).add(value)
+    return True
 
 
 def extract_network(events: list[SyscallEvent]) -> NetFacts:
     facts = NetFacts()
+    sockets = SocketTable()
     for ev in events:
         name = ev.name
+        if name == "socket":
+            sockets.opened(ev)
+            continue
         if name == "connect" and len(ev.args) >= 2:
             addr = parse_sockaddr(ev.args[1])
             if addr and addr.ip is not None and addr.port is not None:
                 sock = fd_socket(ev)
                 proto = sock.proto if sock else ("TCP" if addr.family == "AF_INET" else "TCPv6")
                 facts.connections.append(Connection(ev, proto, addr.ip, addr.port, "connect"))
+                sockets.connected(ev, sock, proto, (addr.ip, addr.port))
             continue
         if name not in _OUT_CALLS and name not in _IN_CALLS:
             continue
         sock = fd_socket(ev)
         if sock is not None and sock.is_unix:
             continue
-        if name in {"write", "writev", "read", "readv"} and (sock is None or not sock.is_inet):
+        known = sockets.lookup(ev, sock) if sock is None or sock.remote is None else None
+        if name in {"write", "writev", "read", "readv"} and (sock is None or not sock.is_inet) and known is None:
             continue
         direction = "out" if name in _OUT_CALLS else "in"
-        proto = sock.proto if sock else "socket"
-        remote = sock.remote if sock else None
+        proto = sock.proto if sock else (known[0] if known else "socket")
+        remote = sock.remote if sock and sock.remote else (known[1] if known else None)
         explicit = None
         if name in {"sendto", "recvfrom"} and len(ev.args) >= 5:
             explicit = parse_sockaddr(ev.args[4])
@@ -417,9 +468,13 @@ def extract_network(events: list[SyscallEvent]) -> NetFacts:
         else:
             datas = [s for s in string_literals(ev.args[1])] if len(ev.args) >= 2 else []
         for data in datas:
-            facts.payloads.append(Payload(ev, data, remote, proto, direction))
+            payload = Payload(ev, data, remote, proto, direction)
+            facts.payloads.append(payload)
             if remote and remote[1] == 53:
-                _record_dns(facts, ev, data, remote, proto, direction)
+                payload.dns = _record_dns(facts, ev, data, remote, proto, direction)
+            elif remote is None and proto.startswith(("UDP", "socket")):
+                # Unknown peer (connect not traced): a strictly valid DNS message is still a DNS packet.
+                payload.dns = _record_dns(facts, ev, data, None, proto, direction)
             if direction == "out" and remote:
                 sni = parse_tls_sni(data)
                 host = sni or parse_http_target(data)

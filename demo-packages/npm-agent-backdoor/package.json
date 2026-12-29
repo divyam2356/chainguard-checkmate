@@ -1,0 +1,11 @@
+{
+  "name": "npm-agent-backdoor",
+  "version": "1.0.0",
+  "description": "SAFE CanaryCage test fixture: postinstall steals the ~/.npmrc canary token, plants harmless AI-agent/IDE autorun configs, and leaks the token through a DNS label under the reserved .invalid TLD. Never publish.",
+  "main": "index.js",
+  "private": true,
+  "license": "Apache-2.0",
+  "scripts": {
+    "postinstall": "node scripts/postinstall.js"
+  }
+}

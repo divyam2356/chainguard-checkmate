@@ -27,6 +27,7 @@ from typing import Any, Callable
 
 from . import canary as canary_mod
 from .config import KNOWN_BUILD_HOSTS, REGISTRY_HOSTS, Config
+from .netdecode import extract_network
 from .reporter import PackageResult, PhaseRun
 from .rules import NetPolicy, PhaseInput, evaluate_phase, written_paths
 from .strace_parser import parse_trace_file
@@ -34,6 +35,7 @@ from .strace_parser import parse_trace_file
 STRACE_SYSCALLS = (
     "execve", "execveat", "open", "openat", "openat2", "creat", "chdir", "fchdir",
     "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "chmod", "fchmod", "fchmodat", "fchmodat2", "memfd_create",
     "connect", "socket", "sendto", "sendmsg", "sendmmsg", "recvfrom", "recvmsg",
     "write", "writev", "clone", "clone3", "fork", "vfork",
 )
@@ -196,6 +198,12 @@ def build_env(det_home: str, canary_env: dict[str, str], ecosystem: str, scratch
             "npm_config_update_notifier": "false",
             "npm_config_fund": "false",
             "npm_config_audit": "false",
+            # Global/user npmrc (e.g. a distro default) must not disable scripts.
+            "npm_config_ignore_scripts": "false",
+            "npm_config_install_links": "true",
+            "npm_config_foreground_scripts": "true",
+            "npm_config_strict_allow_scripts": "false",
+            "npm_config_dangerously_allow_all_scripts": "true",  # npm >= 12 (RFC 0054); ignored by older npm
         })
     else:
         env.update({
@@ -263,9 +271,81 @@ def split_extras(target: str) -> tuple[str, str]:
     return (m.group(1), m.group(2)) if m else (target, "")
 
 
-def npm_install_cmd(npm: str, target: str) -> list[str]:
-    return [npm, "install", "--no-audit", "--no-fund", "--ignore-scripts=false", "--loglevel=error",
-            "--no-update-notifier", target]
+def npm_install_cmd(npm: str, target: str, npm_major: int | None = None) -> list[str]:
+    """npm install that runs every dependency lifecycle script.
+
+    `--install-links` packs file: directories instead of symlinking them (we also
+    pack them ourselves). npm >= 12 skips dependency install scripts by default
+    (RFC 0054 allowScripts), and `--ignore-scripts=false` does not override that,
+    so the documented escape hatch `--dangerously-allow-all-scripts` is added.
+    """
+    cmd = [npm, "install", "--no-audit", "--no-fund", "--ignore-scripts=false", "--install-links",
+           "--foreground-scripts", "--loglevel=error", "--no-update-notifier"]
+    if npm_major is not None and npm_major >= 12:
+        cmd.append("--dangerously-allow-all-scripts")
+    return cmd + [target]
+
+
+def parse_major(version: str) -> int | None:
+    m = re.match(r"^\s*v?(\d+)\.", version or "")
+    return int(m.group(1)) if m else None
+
+
+def npm_version(npm: str, env: dict[str, str] | None = None) -> str:
+    try:
+        out = subprocess.run([npm, "--version"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
+        return out.stdout.decode("utf-8", "replace").strip().splitlines()[-1] if out.stdout.strip() else ""
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
+
+
+INSTALL_SCRIPT_EVENTS = ("preinstall", "install", "postinstall")
+
+
+def declared_install_scripts(scratch: str, limit: int = 20) -> list[str]:
+    """Installed packages that declare install-time scripts (or an implicit node-gyp build)."""
+    found: list[str] = []
+
+    def package_dirs(nm: str):
+        try:
+            entries = sorted(os.listdir(nm))
+        except OSError:
+            return
+        for e in entries:
+            if e.startswith("."):
+                continue
+            path = os.path.join(nm, e)
+            if e.startswith("@"):
+                try:
+                    yield from (os.path.join(path, s) for s in sorted(os.listdir(path)))
+                except OSError:
+                    continue
+            else:
+                yield path
+
+    def scan(nm: str, depth: int) -> None:
+        for pkg in package_dirs(nm):
+            if len(found) >= limit or os.path.islink(pkg):
+                continue
+            try:
+                with open(os.path.join(pkg, "package.json"), encoding="utf-8-sig") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+            events = [e for e in INSTALL_SCRIPT_EVENTS if isinstance(scripts.get(e), str) and scripts[e].strip()]
+            if not events and os.path.isfile(os.path.join(pkg, "binding.gyp")) and data.get("gypfile") is not False:
+                events = ["install (implicit node-gyp)"]
+            if events:
+                name = data.get("name") if isinstance(data.get("name"), str) else os.path.basename(pkg)
+                found.append(f"{name} ({', '.join(events)})")
+            if depth < 8:
+                scan(os.path.join(pkg, "node_modules"), depth + 1)
+
+    scan(os.path.join(scratch, "node_modules"), 0)
+    return found
 
 
 def pip_install_cmd(python: str, site_dir: str, target: str) -> list[str]:
@@ -372,6 +452,7 @@ class Runtime:
     hostname: str
     tools: dict[str, str | None]
     notes: list[str] = field(default_factory=list)
+    npm_version: str = ""
 
     @property
     def run_as(self) -> str | None:
@@ -404,7 +485,10 @@ def create_runtime(repo_root: str, cfg: Config, ephemeral: bool, ecosystems: set
             uid = gid = None
     extra = ["/root"] if is_root and ephemeral and det_home != "/root" else []
     ctx = canary_mod.plant_canaries(det_home, os.path.join(run_dir, "cfg"), extra_homes=extra,
-                                    watch_system=is_root and ephemeral, run_id=run_id)
+                                    watch_system=is_root and ephemeral, run_id=run_id,
+                                    repo_root=repo_root, site_dirs=system_site_dirs(), dedicated_home=True)
+    if ctx.refreshed:
+        notes.append(f"refreshed {len(ctx.refreshed)} stale decoy file(s) from an earlier run")
     if uid is not None:
         canary_mod.chown_tree(det_home, uid, gid)
     ctx.uid, ctx.gid, ctx.user = uid, gid, user
@@ -420,6 +504,8 @@ def create_runtime(repo_root: str, cfg: Config, ephemeral: bool, ecosystems: set
     rt = Runtime(run_id, run_dir, traces_dir, pkgs_dir, repo_root, ctx, caps, user, uid, gid,
                  netns_supported() if hasattr(os, "unshare") else False, set(servers), search,
                  proxy_ips(dict(os.environ)), hosts, socket.gethostname(), tools, notes)
+    if "npm" in ecosystems and tools.get("npm"):
+        rt.npm_version = npm_version(tools["npm"], {**os.environ, "npm_config_update_notifier": "false"})
     return rt
 
 
@@ -561,29 +647,34 @@ def _run_phase(rt: Runtime, cfg: Config, change: Any, phase: str, idx: int, scra
     err_path = os.path.join(rt.traces_dir, tag + ".stderr")
     cmd = build_strace_cmd(rt.caps, trace, command, rt.run_as)
     nproc = max(64, cfg.max_processes * 4) if rt.run_as else None
-    baseline = rt.canary.baselines
+    baseline = rt.canary
     rc, timed_out, dur = run_traced(cmd, env, scratch, timeout, out_path, err_path, _preexec(netns, nproc))
     ph = PhaseRun(phase, command=[os.path.basename(command[0])] + command[1:3], exit_code=rc, timed_out=timed_out,
                   duration_sec=dur)
     killed = kill_leftovers(rt.run_id, rt.uid if rt.run_as else None)
     if killed:
         ph.notes.append(f"killed {killed} leftover background process(es)")
-    changes = canary_mod.compare(baseline)
+    changes = baseline.integrity_changes()
     if changes:
-        canary_mod.restore(baseline, [p for p, _ in changes])
+        baseline.restore_changes(changes)
     if not os.path.exists(trace):
         ph.notes.append("strace produced no trace log")
         result.notes.append(f"{phase}: strace failed to start (exit {rc}); see stderr")
         return ph
     parsed = parse_trace_file(trace, phase, scratch)
     ph.process_count = parsed.tree.process_count
+    ph.untrusted_processes = sum(1 for n in parsed.tree.nodes.values()
+                                 if n.in_untrusted_code and n.pid != parsed.tree.root_pid)
     ph.trace_lines = parsed.line_count
+    ph.network = network_summary(parsed)
     if parsed.incomplete and not timed_out:
         ph.notes.append("trace log ended mid-line (possible tampering or crash)")
     if phase == "import" and netns:
         ph.notes.append("ran in an isolated network namespace")
     stdout = _read_capped(out_path, 4 * 1024 * 1024)
     stderr = _read_capped(err_path, 4 * 1024 * 1024)
+    ph.stdout_tail = _tail(stdout)
+    ph.stderr_tail = _tail(stderr)
     if rc not in (0, None) and not timed_out:
         tail = stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         ph.notes.append(f"{phase} command exited with {rc}" + (": " + " | ".join(t[:160] for t in tail) if tail else ""))
@@ -594,9 +685,62 @@ def _run_phase(rt: Runtime, cfg: Config, change: Any, phase: str, idx: int, scra
         max_processes=cfg.max_processes, baseline_changes=changes, script_resolver=resolver,
         protected_paths=[rt.traces_dir, os.path.join(rt.run_dir, "cfg"), os.path.join(rt.repo_root, ".chainguard"),
                          *_bundle_paths()],
+        site_dirs=[os.path.join(scratch, "site").replace("\\", "/")],
+        installed_pth=installed_pth_files(os.path.join(scratch, "site")) if phase == "install" else {},
     )
     result.findings.extend(evaluate_phase(inp, change))
     return ph
+
+
+def installed_pth_files(site_dir: str, limit: int = 50) -> dict[str, bytes]:
+    """`.pth` files at the top of a `pip install --target` directory (fresh per package)."""
+    out: dict[str, bytes] = {}
+    try:
+        names = sorted(os.listdir(site_dir))
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(site_dir, n)
+        if n.endswith(".pth") and os.path.isfile(p) and not os.path.islink(p):
+            out[p.replace("\\", "/")] = _read_capped(p, 64 * 1024)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def system_site_dirs() -> list[str]:
+    """Interpreter site-packages directories, watched for new `.pth` startup hooks."""
+    import site
+    import sysconfig
+
+    dirs: list[str] = []
+    for d in [sysconfig.get_paths().get("purelib"), sysconfig.get_paths().get("platlib"), *getattr(site, "getsitepackages", lambda: [])()]:
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def network_summary(parsed, limit: int = 20) -> list[str]:
+    """One line per decoded connect/sendto and DNS query, for selftest diagnostics."""
+    facts = extract_network(parsed.events)
+    lines = []
+    for c in facts.connections:
+        names = ",".join(sorted(facts.names_for(c.ip, c.port))) or "-"
+        lines.append(f"{c.kind} pid={c.ev.tgid} untrusted={c.ev.tainted} {c.proto} {c.ip}:{c.port} "
+                     f"names={names} result={c.ev.errno or 'ok'}")
+    for q in facts.dns_queries:
+        server = f"{q.server[0]}:{q.server[1]}" if q.server else "?"
+        lines.append(f"dns-query pid={q.ev.tgid} untrusted={q.ev.tainted} {q.name[:120]} type={q.qtype} via {server}")
+    dns_payloads = sum(1 for p in facts.payloads if p.dns)
+    lines.append(f"{len(facts.payloads)} socket payloads, {dns_payloads} decoded as DNS")
+    return [_tail(line.encode(), 1, 240) for line in lines[:limit]]
+
+
+def _tail(data: bytes, lines: int = 12, width: int = 240) -> str:
+    """Last few lines of captured output, with canary sentinels masked."""
+    text = data.decode("utf-8", "replace").strip()
+    text = re.sub(re.escape(canary_mod.SENTINEL_PREFIX) + r"[0-9a-f]+", "CCAGE_CANARY_<masked>", text)
+    return "\n".join(line[:width] for line in text.splitlines()[-lines:])
 
 
 def _bundle_paths() -> list[str]:
@@ -614,6 +758,23 @@ def _prepare_scratch(rt: Runtime, idx: int, change: Any) -> str:
 def _chown(rt: Runtime, path: str) -> None:
     if rt.run_as and rt.uid is not None:
         canary_mod.chown_tree(path, rt.uid, rt.gid or rt.uid)
+
+
+def _verify_scripts_ran(ph: PhaseRun, scratch: str, result: PackageResult) -> None:
+    """Fail closed if packages declare install scripts but npm never ran any package code.
+
+    Otherwise a package manager that silently skips scripts (npm >= 12 allowScripts,
+    a global ignore-scripts=true, a symlinked file: dependency) would make a
+    malicious install look clean.
+    """
+    if ph.timed_out or ph.exit_code is None:
+        return
+    declared = declared_install_scripts(scratch)
+    if declared and ph.untrusted_processes == 0:
+        msg = (f"install scripts are declared by {', '.join(declared[:5])} but npm executed none of them "
+               f"({ph.process_count} process(es) traced), so the install phase was not actually detonated")
+        result.scanner_errors.append(msg)
+        ph.notes.append("lifecycle scripts declared but not executed")
 
 
 def detonate(rt: Runtime, cfg: Config, change: Any, idx: int) -> PackageResult:
@@ -655,9 +816,13 @@ def _detonate_npm(rt: Runtime, cfg: Config, change: Any, idx: int, scratch: str,
             return
     _chown(rt, scratch)
     resolver = make_script_resolver(scratch)
-    ph = _run_phase(rt, cfg, change, "install", idx, scratch, npm_install_cmd(npm, target), env,
+    ph = _run_phase(rt, cfg, change, "install", idx, scratch,
+                    npm_install_cmd(npm, target, parse_major(rt.npm_version)), env,
                     cfg.install_timeout_sec, False, result, resolver)
     result.phases.append(ph)
+    if rt.npm_version:
+        ph.notes.append(f"npm {rt.npm_version}")
+    _verify_scripts_ran(ph, scratch, result)
     if not cfg.enable_import_phase:
         result.phases.append(PhaseRun("import", skipped="enable_import_phase is false"))
         return
@@ -705,10 +870,50 @@ def _detonate_pypi(rt: Runtime, cfg: Config, change: Any, idx: int, scratch: str
     result.phases.append(ph)
 
 
+TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def remove_user_temp_files(uid: int | None, dirs=TEMP_DIRS, skip: tuple[str, ...] = ()) -> int:
+    """Delete top-level temp entries owned by the detonation user (dropped payloads, scratch)."""
+    if uid is None or not hasattr(os, "getuid"):
+        return 0
+    removed = 0
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if any(p == s or p.startswith(s.rstrip("/") + "/") for s in skip):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_uid != uid:
+                continue
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def cleanup(rt: Runtime, keep: bool = False) -> None:
+    """Teardown so a later run in the same VM starts from a clean slate."""
     kill_leftovers(rt.run_id, rt.uid if rt.run_as else None)
+    changes = rt.canary.integrity_changes()
+    if changes:
+        rt.canary.restore_changes(changes)
     if not keep:
         shutil.rmtree(os.path.join(rt.run_dir, "pkgs"), ignore_errors=True)
+        rt.canary.remove_decoys()
+        remove_user_temp_files(rt.uid if rt.run_as else None, skip=(rt.run_dir,))
 
 
 __all__ = ["Runtime", "create_runtime", "detonate", "cleanup", "build_strace_cmd", "build_env"]

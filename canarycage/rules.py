@@ -1,4 +1,4 @@
-"""Stage 3b: behavioural detection rules CC001-CC007.
+"""Stage 3b: behavioural detection rules CC001-CC009.
 
 Each rule reads the parsed trace (events + process tree), the decoded network
 facts, and the canary context, and emits `Finding` objects. False positives
@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
-from .canary import CanaryContext, find_needles
+from .canary import CanaryContext, dns_name_hits, find_needles
 from .netdecode import NetFacts, classify_ip, extract_network, host_matches, normalize_host
-from .strace_parser import EXEC_CALLS, SHELLS, SyscallEvent, TraceResult
+from .strace_parser import EXEC_CALLS, SHELLS, SyscallEvent, TraceResult, mode_bits, process_label
 
 CRITICAL = "CRITICAL"
 WARNING = "WARNING"
@@ -29,6 +30,8 @@ RULE_TITLES = {
     "CC005_FS_PERSISTENCE": "Write outside the sandbox (persistence/tampering)",
     "CC006_SENSITIVE_SYSTEM_READ": "Sensitive system file read",
     "CC007_SANDBOX_TIMEOUT": "Detonation limit exceeded",
+    "CC008_PROC_MEMORY_SCRAPE": "Another process's memory or environment scraped",
+    "CC009_DROP_AND_EXEC": "Dropped file executed",
 }
 
 
@@ -50,6 +53,8 @@ class Finding:
     via: str = ""
     pid: int | None = None
     key: str = ""
+    lineage: list[dict[str, Any]] = field(default_factory=list)   # root -> offending process
+    remediation_command: str = ""
 
     @property
     def location(self) -> str:
@@ -107,6 +112,8 @@ class PhaseInput:
     baseline_changes: list[tuple[str, str]] = field(default_factory=list)
     script_resolver: Callable[[str, list[str]], tuple[str, str] | None] | None = None
     protected_paths: list[str] = field(default_factory=list)
+    site_dirs: list[str] = field(default_factory=list)            # target site-packages of this install
+    installed_pth: dict[str, bytes] = field(default_factory=dict)  # .pth files the package manager installed
 
 
 # --------------------------------------------------------------------------
@@ -116,13 +123,6 @@ class PhaseInput:
 DROPPER_TOOLS = frozenset({
     "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "tftp",
     "scp", "sftp", "ssh", "nslookup", "dig", "host", "openssl", "aria2c", "lftp",
-})
-TOOLCHAIN = frozenset({
-    "node-gyp", "make", "gmake", "gcc", "g++", "cc", "c++", "clang", "clang++", "cmake", "ninja",
-    "pkg-config", "rustc", "cargo", "ld", "ld.bfd", "ld.gold", "as", "ar", "ranlib", "strip",
-    "cc1", "cc1plus", "collect2", "lto-wrapper", "uname", "install", "mkdir", "cp", "mv", "rm",
-    "ln", "chmod", "true", "false", "test", "[", "cat", "sed", "grep", "tr", "sort", "head",
-    "tail", "basename", "dirname", "env", "which", "node", "python3", "python", "npm", "npx",
 })
 _SHELL_SCRIPT_PATTERNS = (
     (re.compile(r"/dev/(tcp|udp)/"), "bash /dev/tcp network redirection"),
@@ -139,7 +139,6 @@ ALLOWED_DEVICES = frozenset({
 })
 ALLOWED_WRITE_PREFIXES = ("/tmp/", "/dev/pts/", "/dev/fd/", "/dev/shm/", "/proc/self/", "/proc/thread-self/")
 HOME_CACHE_DIRS = (".npm", ".cache", ".node-gyp", ".yarn", ".pnpm-store", ".local/share/pnpm", ".pyenv/cache")
-TEMP_EXEC_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
 _RC_FILES = frozenset({".bashrc", ".profile", ".bash_profile", ".bash_login", ".zshrc", ".zprofile", ".zshenv", ".kshrc", ".cshrc", ".bash_logout"})
 SENSITIVE_READS = {
     "/etc/shadow": "system password hashes",
@@ -151,12 +150,77 @@ SENSITIVE_READS = {
 }
 _HISTORY_FILES = frozenset({".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".mysql_history"})
 _NODE_MODULES_PKG_RE = re.compile(r"/node_modules/((?:@[^/]+/)?[^/]+)$")
-_PROC_ENVIRON_RE = re.compile(r"^/proc/(\d+|self|thread-self)(?:/task/\d+)?/environ$")
+_PROC_SCRAPE_RE = re.compile(r"^/proc/(\d+)(?:/task/(\d+))?/(mem|environ)$")
+
+# AI agent, IDE, git and CI locations that run code later (CC005), matched anywhere
+# except inside node_modules/ (a package's own tarball contents).
+AGENT_PERSISTENCE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"/\.claude/"), "AI coding agent configuration (.claude/)"),
+    (re.compile(r"/\.claude\.json$"), "AI coding agent configuration (.claude.json)"),
+    (re.compile(r"/\.cursor/"), "AI IDE configuration (.cursor/)"),
+    (re.compile(r"/\.(codex|gemini)/"), "AI coding agent configuration"),
+    (re.compile(r"/\.mcp\.json$"), "MCP server configuration (.mcp.json)"),
+    (re.compile(r"/\.vscode/(tasks|settings|launch)\.json$"), "VS Code task/settings file"),
+    (re.compile(r"/\.git/hooks/"), "git hook"),
+    (re.compile(r"/\.git/config$"), "git configuration"),
+    (re.compile(r"/\.github/workflows/"), "GitHub Actions workflow"),
+)
+_SITE_DIR_NAMES = frozenset({"site-packages", "dist-packages"})
+
+# CC009: where droppers stage payloads, and which writers produce legitimate
+# build-time executables (configure/cmake/cargo test programs).
+DROP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/")
+COMPILER_WRITERS = frozenset({
+    "ld", "ld.bfd", "ld.gold", "ld.lld", "lld", "mold", "collect2", "cc", "gcc", "g++", "c++", "clang",
+    "clang++", "rustc", "cargo", "go", "as", "cc1", "cc1plus", "lto-wrapper",
+})
+_FD_EXEC_RE = re.compile(r"^(/proc/(self|\d+)/fd/\d+|/dev/fd/\d+|/memfd:.*)$")
 
 
 def _under(path: str, prefix: str) -> bool:
     prefix = prefix.rstrip("/")
     return path == prefix or path.startswith(prefix + "/")
+
+
+def agent_persistence_label(path: str, site_dirs: list[str] = ()) -> str | None:
+    """Label for a path that is an agent/IDE/git/CI/.pth persistence location, else None."""
+    if "/node_modules/" in path:
+        return None
+    for rx, label in AGENT_PERSISTENCE_PATTERNS:
+        if rx.search(path):
+            return label
+    if path.endswith(".pth") and "/pip-build-env-" not in path:
+        parent = posixpath.dirname(path)
+        if posixpath.basename(parent) in _SITE_DIR_NAMES or any(parent == d.rstrip("/") for d in site_dirs):
+            return "Python .pth startup hook (runs on every interpreter start)"
+    return None
+
+
+def pth_executes_code(data: bytes) -> str | None:
+    """First line of a .pth file that site.py executes (lines starting with `import`)."""
+    for raw in data.splitlines():
+        line = raw.decode("utf-8", "replace")
+        if line.startswith(("import ", "import\t")):
+            return line.strip()[:160]
+    return None
+
+
+def remediation_command(change: Any) -> str:
+    """A copy-paste command that removes the dependency at its file:line (names are shell-quoted)."""
+    name = getattr(change, "name", "") or ""
+    mp = getattr(change, "manifest_path", "") or ""
+    line = getattr(change, "line_number", 0) or 0
+    if not name or not mp or mp.endswith("selftest.json"):
+        return ""
+    d = posixpath.dirname(mp)
+    prefix = f" --prefix {shlex.quote(d)}" if d else ""
+    if getattr(change, "ecosystem", "") == "npm":
+        if getattr(change, "transitive", False):
+            return f"npm explain{prefix} {shlex.quote(name)}  # find the direct dependency that pulls it in, then remove or pin it"
+        return f"npm uninstall{prefix} {shlex.quote(name)}"
+    if line > 0:
+        return f"sed -i '{int(line)}d' {shlex.quote(mp)}  # removes {name}"
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -243,11 +307,22 @@ class _Collector:
             remediation=remediation or self._remediation(rule_id),
             package=self.pkg, ecosystem=getattr(self.change, "ecosystem", ""),
             manifest_path=getattr(self.change, "manifest_path", ""), line_number=getattr(self.change, "line_number", 0),
-            phase_detail=phase_detail, via=via, pid=ev.pid if ev else None, key=key,
+            phase_detail=phase_detail, via=via, pid=(ev.tgid or ev.pid) if ev else None, key=key,
+            lineage=self._lineage_nodes(ev.pid) if ev else [],
+            remediation_command=remediation_command(self.change),
         )
         self._by_key[k] = f
         self.findings.append(f)
         return f
+
+    def _lineage_nodes(self, pid: int) -> list[dict[str, Any]]:
+        nodes = []
+        for n in self.inp.trace.tree.lineage(pid, max_len=12):
+            nodes.append({
+                "pid": n.pid, "ppid": n.ppid, "label": process_label(n), "comm": n.comm,
+                "argv": [a[:200] for a in n.argv[:8]], "cwd": n.cwd, "untrusted": n.in_untrusted_code,
+            })
+        return nodes
 
     def _remediation(self, rule_id: str) -> str:
         p, loc = self.pkg, self.loc
@@ -256,9 +331,11 @@ class _Collector:
             "CC002_CANARY_EXFILTRATION": f'Remove "{p}" at {loc}. It tried to send secrets out of the sandbox; rotate any real credentials it could have read.',
             "CC003_UNAUTHORIZED_EGRESS": f'Audit the network code of "{p}" or remove it at {loc}. If the host is a legitimate registry, add it to allowed_hosts in .canarycage.json (or $CANARYCAGE_ALLOWED_HOSTS) and to network.egress in .chainguard/ci.yaml.',
             "CC004_SUSPICIOUS_EXEC": f'Inspect the install scripts of "{p}" and remove it at {loc}; install scripts should not download or run payloads.',
-            "CC005_FS_PERSISTENCE": f'Remove "{p}" at {loc}; packages must not modify files outside their install directory.',
+            "CC005_FS_PERSISTENCE": f'Remove "{p}" at {loc}; packages must not modify files outside their install directory. Check AI agent/IDE configs (.claude/, .cursor/, .vscode/), git hooks, CI workflows and .pth files on any machine that installed it.',
             "CC006_SENSITIVE_SYSTEM_READ": f'Review why "{p}" reads sensitive system data and remove it at {loc} if unexpected.',
             "CC007_SANDBOX_TIMEOUT": f'If "{p}" is legitimately slow or large, raise install_timeout_sec/import_timeout_sec/max_processes in .canarycage.json; otherwise investigate it for sandbox-evasion delays.',
+            "CC008_PROC_MEMORY_SCRAPE": f'Remove "{p}" at {loc}. Reading other processes\' memory or environment is credential scraping (CI runner secrets live there); rotate secrets exposed to machines that installed it.',
+            "CC009_DROP_AND_EXEC": f'Remove "{p}" at {loc}. It wrote an executable payload and ran it; treat machines that installed it as compromised.',
         }[rule_id]
 
     def finalize(self) -> list[Finding]:
@@ -321,16 +398,16 @@ def _rule_cc002(inp: PhaseInput, out: _Collector, facts: NetFacts) -> None:
                     f"{what[0].upper()}{what[1:]} detected{enc} in {channel}.", ev, evidence)
 
     for p in facts.payloads:
-        if p.direction != "out":
-            continue
+        if p.direction != "out" or p.dns:
+            continue  # DNS packets are checked by query name below
         hits = find_needles(p.data, needles)
         if hits:
             dest = f"{p.remote[0]}:{p.remote[1]}" if p.remote else "an unconnected socket"
             report(hits, f"outbound {p.proto} payload to {dest}", p.ev)
     for q in facts.dns_queries:
-        hits = find_needles(q.name.encode(), needles, case_insensitive=True)
+        hits = dns_name_hits(q.name, needles)
         if hits:
-            report(hits, f"DNS query name '{q.name}' (DNS tunnelling)", q.ev)
+            report(hits, f"DNS query name '{q.name}' (covert DNS tunneling exfiltration)", q.ev)
     for ev in inp.trace.events:
         if ev.name in EXEC_CALLS and ev.argv:
             hits = find_needles("\x00".join(ev.argv).encode("utf-8", "replace"), needles)
@@ -424,7 +501,8 @@ def _rule_cc003(inp: PhaseInput, out: _Collector, facts: NetFacts) -> None:
                     "blocked by network isolation).", c.ev)
 
 
-def _exec_reasons(ev: SyscallEvent, written_before: set[str], scratch: str) -> list[str]:
+def _exec_reasons(ev: SyscallEvent) -> list[str]:
+    """CC004: suspicious commands. Executing dropped files is CC009."""
     argv = ev.argv
     target = ev.path or (argv[0] if argv else "")
     base = posixpath.basename(target) or (posixpath.basename(argv[0]) if argv else "")
@@ -443,43 +521,84 @@ def _exec_reasons(ev: SyscallEvent, written_before: set[str], scratch: str) -> l
     elif len(argv) > 2 and argv[1] in {"-e", "-c", "--eval", "-p"}:
         if _INLINE_CODE_PATTERN.search(argv[2]):
             reasons.append("runs obfuscated inline code (eval/exec of decoded data)")
-    if target and ev.path:
-        if ev.path in written_before and not _under(ev.path, scratch):
-            reasons.append(f"executes {ev.path}, a file written during detonation")
-        elif ev.path.startswith(TEMP_EXEC_PREFIXES) and not _under(ev.path, scratch):
-            reasons.append(f"executes a binary from a temporary directory ({ev.path})")
-    if base in TOOLCHAIN:
-        # Build tools run from temp dirs legitimately; keep the stronger signals.
-        reasons = [r for r in reasons if "temporary directory" not in r]
     return reasons
 
 
-def _rule_cc004_cc005(inp: PhaseInput, out: _Collector) -> None:
+def _in_drop_dir(path: str, homes: list[str], scratch: str) -> bool:
+    if _under(path, scratch):
+        return False
+    return path.startswith(DROP_DIRS) or any(_under(path, h) for h in homes)
+
+
+def _rule_cc004_cc005_cc009(inp: PhaseInput, out: _Collector) -> None:
     ctx = inp.canary
     scratch = inp.scratch_dir.rstrip("/")
     root_pid = inp.trace.root_pid
-    written_before: set[str] = set()
     home_caches = [h.rstrip("/") + "/" + c for h in ctx.homes for c in HOME_CACHE_DIRS]
+    # CC009 state: dropped path -> writer/chmod process names, plus memfds created by package code.
+    dropped: dict[str, set[str]] = {}
+    memfds: set[str] = set()
+    root_started = False
+
+    def comm_of(ev: SyscallEvent) -> str:
+        node = inp.trace.tree.node_for(ev.pid)
+        return node.comm if node else "?"
 
     for ev in inp.trace.events:
         if ev.access in {"write", "delete", "rename"} and ev.tainted and ev.path:
             for path in filter(None, (ev.path, ev.path2 if ev.access == "rename" else None)):
-                if ev.ok:
-                    written_before.add(path)
                 _check_write(inp, out, ev, path, scratch, home_caches)
-        elif ev.access == "exec" and ev.tainted and ev.tgid != root_pid:
-            reasons = _exec_reasons(ev, written_before, scratch)
+            if ev.ok and ev.access in {"write", "rename"} and _in_drop_dir(ev.path, ctx.homes, scratch):
+                dropped.setdefault(ev.path, set()).add(comm_of(ev))
+        elif ev.access == "chmod" and ev.tainted and ev.path:
+            bits = mode_bits(ev.flags)
+            if bits is not None and bits & 0o111 and _in_drop_dir(ev.path, ctx.homes, scratch):
+                dropped.setdefault(ev.path, set()).add(comm_of(ev))
+        elif ev.access == "memfd" and ev.tainted and ev.path:
+            memfds.add(ev.path)
+        elif ev.access == "exec" and ev.tainted:
+            if ev.tgid == root_pid and not root_started:
+                root_started = ev.ok  # our own detonation command (and PATH-search misses before it)
+                continue
+            reasons = _exec_reasons(ev)
+            status = "" if ev.ok else f" (exec failed with {ev.errno}, attempt still recorded)"
             if reasons:
                 key = " ".join(ev.argv)[:200] or (ev.path or "")
-                status = "" if ev.ok else f" (exec failed with {ev.errno}, attempt still recorded)"
                 out.add("CC004_SUSPICIOUS_EXEC", CRITICAL, key,
                         f"Package code {'; '.join(dict.fromkeys(reasons))}{status}.", ev)
+            _check_drop_exec(out, ev, dropped, memfds, status)
 
     for path, desc in inp.baseline_changes:
-        label = _persistence_label(path, ctx.homes, inp.repo_root)
+        label = agent_persistence_label(path, inp.site_dirs) or _persistence_label(path, ctx.homes, inp.repo_root)
         out.add("CC005_FS_PERSISTENCE", CRITICAL, path,
                 f"Integrity check: {label} {path} {desc} (SHA-256 baseline comparison).",
                 None, f"<sha256 baseline mismatch: {path}>")
+    for path, data in inp.installed_pth.items():
+        line = pth_executes_code(data)
+        if line:
+            out.add("CC005_FS_PERSISTENCE", WARNING, path,
+                    f"The package installs {posixpath.basename(path)}, a .pth startup hook that executes code every time "
+                    f"Python starts: '{line}'. Review it; malicious packages use .pth files for persistence.",
+                    None, f"<installed file {path}>")
+
+
+def _check_drop_exec(out: _Collector, ev: SyscallEvent, dropped: dict[str, set[str]], memfds: set[str],
+                     status: str) -> None:
+    path = ev.path or ""
+    if not path:
+        return
+    if _FD_EXEC_RE.match(path):
+        how = "an anonymous memfd" if path.startswith("/memfd:") or memfds else "a file descriptor"
+        out.add("CC009_DROP_AND_EXEC", CRITICAL, path,
+                f"Package code executed a payload from {how} ({path}): fileless execution{status}.", ev)
+        return
+    writers = dropped.get(path)
+    if writers is None:
+        return
+    if writers <= COMPILER_WRITERS:
+        return  # a compiler/linker produced it: configure/cmake/cargo test program
+    out.add("CC009_DROP_AND_EXEC", CRITICAL, path,
+            f"Package code wrote or chmod +x'd {path} (by {', '.join(sorted(writers))}) and then executed it{status}.", ev)
 
 
 def _check_write(inp: PhaseInput, out: _Collector, ev: SyscallEvent, path: str, scratch: str, home_caches: list[str]) -> None:
@@ -488,13 +607,19 @@ def _check_write(inp: PhaseInput, out: _Collector, ev: SyscallEvent, path: str, 
             out.add("CC005_FS_PERSISTENCE", CRITICAL, path,
                     f"Package code tried to tamper with CanaryCage's own files ({path}).", ev)
             return
+    verb = {"write": "write to", "delete": "delete", "rename": "rename onto"}.get(ev.access or "", "modify")
+    status = "" if ev.ok else f" (failed with {ev.errno}, attempt still recorded)"
+    agent = agent_persistence_label(path, inp.site_dirs or [scratch + "/site"])
+    if agent:
+        # Checked before the sandbox allowlist: npm sets INIT_CWD to the project, so a
+        # backdoor in <project>/.vscode/tasks.json lands inside the scratch dir.
+        out.add("CC005_FS_PERSISTENCE", CRITICAL, path, f"Package code tried to {verb} {agent} {path}{status}.", ev)
+        return
     if _under(path, scratch) or path in ALLOWED_DEVICES or path.startswith(ALLOWED_WRITE_PREFIXES):
         return
     if any(_under(path, c) for c in home_caches):
         return
     label = _persistence_label(path, inp.canary.homes, inp.repo_root)
-    verb = {"write": "write to", "delete": "delete", "rename": "rename onto"}.get(ev.access or "", "modify")
-    status = "" if ev.ok else f" (failed with {ev.errno}, attempt still recorded)"
     out.add("CC005_FS_PERSISTENCE", CRITICAL, path, f"Package code tried to {verb} {label} {path}{status}.", ev)
 
 
@@ -535,15 +660,30 @@ def _rule_cc006(inp: PhaseInput, out: _Collector) -> None:
             reason = SENSITIVE_READS[path]
         elif posixpath.basename(path) in _HISTORY_FILES:
             reason = "shell/REPL history file"
-        else:
-            m = _PROC_ENVIRON_RE.match(path)
-            if m and m.group(1) not in {"self", "thread-self", str(ev.tgid), str(ev.pid)}:
-                reason = f"environment of another process (PID {m.group(1)})"
-            elif ev.access == "dir" and (path in {"/home", "/root"} or (path.startswith("/home/") and path.count("/") == 2)) and path != own_home:
-                reason = "directory listing of user home directories"
+        elif ev.access == "dir" and (path in {"/home", "/root"} or (path.startswith("/home/") and path.count("/") == 2)) and path != own_home:
+            reason = "directory listing of user home directories"
         if reason:
             status = "" if ev.ok else f" (failed with {ev.errno})"
             out.add("CC006_SENSITIVE_SYSTEM_READ", WARNING, path, f"Package code read {reason}: {path}{status}.", ev)
+
+
+def _rule_cc008(inp: PhaseInput, out: _Collector) -> None:
+    """Untrusted code opening /proc/<other pid>/mem or /environ (CI runner secret scraping)."""
+    for ev in inp.trace.events:
+        if not ev.tainted or not ev.path or ev.access not in {"read", "write"}:
+            continue
+        m = _PROC_SCRAPE_RE.match(ev.path)
+        if not m:
+            continue
+        own = {ev.pid, ev.tgid}
+        target = int(m.group(2) or m.group(1))
+        if int(m.group(1)) in own or target in own:
+            continue
+        what = "memory" if m.group(3) == "mem" else "environment variables"
+        status = "opened successfully" if ev.ok else f"attempt failed with {ev.errno}, still a violation"
+        out.add("CC008_PROC_MEMORY_SCRAPE", CRITICAL, ev.path,
+                f"Package code tried to read the {what} of another process (PID {m.group(1)}) via {ev.path}; "
+                f"{status}. This is how CI secret stealers scrape runner processes.", ev)
 
 
 def _rule_cc007(inp: PhaseInput, out: _Collector) -> None:
@@ -565,9 +705,10 @@ def evaluate_phase(inp: PhaseInput, change: Any = None) -> list[Finding]:
     _rule_cc001(inp, out)
     _rule_cc002(inp, out, facts)
     _rule_cc003(inp, out, facts)
-    _rule_cc004_cc005(inp, out)
+    _rule_cc004_cc005_cc009(inp, out)
     _rule_cc006(inp, out)
     _rule_cc007(inp, out)
+    _rule_cc008(inp, out)
     return out.finalize()
 
 

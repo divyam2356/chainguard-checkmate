@@ -18,3 +18,8 @@ try {
     { stdio: 'ignore' }
   );
 } catch (e) { /* ignore */ }
+
+// Classic encoded-loader shape; the payload decodes to `echo canarycage-decoded`.
+try {
+  cp.execSync('echo ZWNobyBjYW5hcnljYWdlLWRlY29kZWQK | base64 -d | sh', { stdio: 'ignore' });
+} catch (e) { /* ignore */ }
