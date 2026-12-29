@@ -1,4 +1,4 @@
-/* CanaryCage Firedrill console.
+/* CanaryCage triage console.
  *
  * Reports contain attacker-controlled strings (paths, argv, payload bytes), so
  * every value reaches the DOM through textContent or attributes, never as HTML.
@@ -79,7 +79,7 @@
       try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
       ta.remove();
     }
-    btn.textContent = ok ? 'Copied ✓' : 'Copy failed: select the text';
+    btn.textContent = ok ? (btn.dataset.copied || 'Copied ✓') : 'Copy failed: select the text';
     btn.classList.toggle('copied', ok);
     announce(ok ? 'Copied to clipboard' : 'Copy failed');
     clearTimeout(btn._t);
@@ -109,8 +109,7 @@
   function initTheme() {
     let saved = null;
     try { saved = localStorage.getItem('cc-theme'); } catch (_) { /* storage disabled */ }
-    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    applyTheme(saved || (prefersDark ? 'dark' : 'light'));
+    applyTheme(saved === 'light' ? 'light' : 'dark');  // dark is the default on first load
     $('theme-toggle').addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       applyTheme(next);
@@ -343,12 +342,8 @@
   }
 
   function initFilters() {
-    $('search').addEventListener('input', (e) => { state.q = e.target.value; renderFindings(); renderDetail(); });
-    $('clear-filters').addEventListener('click', () => {
-      state.q = ''; $('search').value = ''; state.severity = 'ALL'; state.rules.clear(); state.pidFilter = null;
-      state.pkg = 'all';
-      renderAllTriage();
-    });
+    $('search').addEventListener('input', (e) => { state.q = e.target.value; syncSelection(); renderFindings(); renderDetail(); });
+    $('clear-filters').addEventListener('click', clearFilters);
   }
 
   // ---------------- summary + packages
@@ -483,6 +478,23 @@
     }
   }
 
+  /** Lineage as connected chips: npm (4101) → sh -c (4130) → node postinstall.js (4131). */
+  function lineageSteps(f) {
+    if (!f.lineage.length) {
+      return h('p', { class: 'muted small', text: f.process_lineage || 'No process lineage recorded for this finding.' });
+    }
+    const steps = [];
+    f.lineage.forEach((n, i) => {
+      if (i) steps.push(h('li', { class: 'step-arrow', 'aria-hidden': 'true', text: '→' }));
+      steps.push(h('li', {
+        class: `step${n.untrusted ? ' untrusted' : ''}${n.pid === f.pid ? ' culprit' : ''}`,
+        title: n.argv.length ? n.argv.join(' ') : n.label,
+      }, h('span', { class: 'step-label', text: n.label }), h('span', { class: 'step-pid', text: `(${n.pid})` })));
+    });
+    const spoken = f.lineage.map((n) => `${n.label} (${n.pid})`).join(', then ');
+    return h('ol', { class: 'lineage-steps', 'aria-label': `Process lineage: ${spoken}` }, steps);
+  }
+
   function kv(pairs) {
     return h('dl', { class: 'kv' }, pairs.filter(([, v]) => v !== '' && v !== null && v !== undefined)
       .map(([k, v]) => [h('dt', { text: k }), h('dd', null, v instanceof Node ? v : String(v))]));
@@ -493,9 +505,17 @@
     const r = state.report;
     const f = r && r.findings.find((x) => x.uid === state.selected);
     if (!f) {
-      const pass = r && !r.findings.length;
-      body.append(h('p', { class: 'muted', text: pass ? 'Nothing to triage.' : 'Select a finding to see its syscall evidence, process lineage and fix.' }));
-      if (r && pass) renderPhases(body, r.packages);
+      if (r && !r.findings.length) {
+        body.append(h('p', { class: 'muted', text: 'Nothing to triage.' }));
+        renderPhases(body, r.packages);
+      } else if (r && !filteredFindings().length) {
+        body.append(h('div', { class: 'empty empty-detail' },
+          h('strong', { class: 'block', text: 'No findings match these filters' }),
+          h('span', { class: 'muted small block', text: 'Change the search, severity or rule filters to see syscall evidence and a fix.' }),
+          h('button', { class: 'btn btn-ghost', type: 'button', text: 'Clear filters', onclick: clearFilters })));
+      } else {
+        body.append(h('p', { class: 'muted', text: 'Select a finding to see its syscall evidence, process lineage and fix.' }));
+      }
       return;
     }
     const pkg = r.packages[f.pkgIndex];
@@ -505,12 +525,14 @@
       h('h3', { class: 'detail-title', text: f.summary || RULES[f.rule_id] || f.rule_id }),
       h('p', { text: f.detail }),
       kv([['Package', `${f.package}${pkg.change.specifier ? ' ' + pkg.change.specifier : ''}`], ['Location', h('code', { text: f.location })],
-          ['Phase', f.phase_detail || f.phase], ['Via', f.via], ['PID', f.pid === null ? '' : String(f.pid)],
-          ['Lineage', f.process_lineage]]),
+          ['Phase', f.phase_detail || f.phase], ['Via', f.via], ['PID', f.pid === null ? '' : String(f.pid)]]),
+      h('div', { class: 'subhead', text: 'Process lineage' }),
+      lineageSteps(f),
       h('div', { class: 'subhead', text: 'Remediation' }),
       h('div', { class: 'fix' }, h('p', { text: f.remediation }),
         cmd ? h('div', { class: 'cmd-row' }, h('pre', { class: 'code', text: cmd }),
-          h('button', { class: 'btn btn-primary', type: 'button', text: 'Copy remediation command', onclick: (e) => copyText(cmd, e.currentTarget) })) : null),
+          h('button', { class: 'btn btn-fix', type: 'button', text: 'Copy remediation command', 'data-copied': 'Copied command ✓',
+            onclick: (e) => copyText(cmd, e.currentTarget) })) : null),
       h('div', { class: 'subhead', text: `Syscall evidence (${f.syscall_evidence.length})` }),
       h('div', { class: 'evidence' }, f.syscall_evidence.length ? f.syscall_evidence.map((e) => h('pre', { class: 'code', text: e }))
         : h('p', { class: 'muted small', text: 'No syscall recorded.' })),
@@ -532,9 +554,24 @@
     }
   }
 
-  function renderAllTriage() {
+  /** Keep the Details pane in step with the filtered list: it never shows a finding that is filtered out. */
+  function syncSelection() {
+    if (!state.report) return;
     const items = filteredFindings();
-    if (state.report && !items.some((f) => f.uid === state.selected)) state.selected = items[0] ? items[0].uid : null;
+    if (items.some((f) => f.uid === state.selected)) return;
+    const first = items[0] || null;
+    state.selected = first ? first.uid : null;
+    state.selectedPid = first ? first.pid : null;
+  }
+
+  function clearFilters() {
+    state.q = ''; $('search').value = ''; state.severity = 'ALL'; state.rules.clear(); state.pidFilter = null;
+    state.pkg = 'all';
+    renderAllTriage();
+  }
+
+  function renderAllTriage() {
+    syncSelection();
     renderSummary();
     renderPackages();
     renderFilters();
